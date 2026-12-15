@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 import types
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness
@@ -4466,6 +4466,7 @@ def test_a_prune_that_fails_says_so_instead_of_raising():
 	original_slow = host_registry.slow_client
 	host_registry.slow_client = lambda host_id: owner.client
 	busy = Exception("409 Conflict: a prune operation is already running")
+	owner.client.api.containers.side_effect = busy
 	for collection in ("containers", "images", "networks", "volumes"):
 		getattr(owner.client, collection).prune.side_effect = busy
 	try:
@@ -6641,6 +6642,100 @@ def test_the_manager_hands_back_what_the_command_printed_and_how_it_ended():
 	assert manager.execute_command("abc", "web", "exit 3") == ("", 3)
 	container.exec_run.return_value = MagicMock(exit_code=0, output=b"caf\xe9")
 	assert manager.execute_command("abc", "web", "cat f") == ("caf\ufffd", 0)
+
+
+def test_container_actions_reject_swarm_tasks_using_the_live_labels():
+	owner = dcb.DockerManager(dcb.host_registry.local_host_id())
+	owner.client = MagicMock()
+	container = _container("not-a-task-looking-name", "running")
+	owner.client.containers.get.return_value = container
+	for marker in ("task", "task.id", "task.name", "node.id", "service.id", "service.name"):
+		container.labels = {f"com.docker.swarm.{marker}": ""}
+		for action in (owner.start_container, owner.stop_container, owner.restart_container, owner.delete):
+			result = action(container.id, container.name, from_schedule=True) if action != owner.delete else action(container.id, container.name)
+			assert result and "Swarm" in result and container.name in result, result
+	for mutation in (container.start, container.stop, container.restart, container.remove):
+		mutation.assert_not_called()
+	container.name = "looks.like.a.1.task"
+	container.labels = {"com.docker.stack.namespace": "example"}
+	assert owner.start_container(container.id, container.name, from_schedule=True) is None
+	container.start.assert_called_once()
+
+
+def test_a_swarm_task_rejects_exec_but_its_logs_can_be_read():
+	owner = dcb.DockerManager(dcb.host_registry.local_host_id())
+	owner.client = MagicMock()
+	container = _container("task-with-logs", "running")
+	container.labels = {"com.docker.swarm.task.id": "task-id"}
+	container.logs.return_value = b"still visible"
+	container.exec_run.return_value = types.SimpleNamespace(exit_code=0, output=b"")
+	owner.client.containers.get.return_value = container
+	ref = dcb.container_ref(owner.host_id, container)
+	finished = threading.Event()
+	with patch.object(dcb, "manager_for", return_value=owner), patch.object(dcb, "send_message") as send:
+		dcb.execute_command(ref, container.name, "true", on_result=lambda result: finished.set())
+		assert finished.wait(2)
+		assert "Swarm" in send.call_args.kwargs["message"]
+		assert "still visible" in dcb.read_logs(ref, container.name)
+	container.exec_run.assert_not_called()
+
+
+def test_swarm_tasks_in_compose_are_not_mutated_with_the_project():
+	task = _container("swarm-task", "running")
+	task.labels = {"com.docker.compose.project": "demo", "com.docker.swarm.service.id": "service-id"}
+	ordinary = _container("ordinary", "running")
+	owner = MagicMock()
+	owner.get_project_info.return_value = types.SimpleNamespace(containers=[task, ordinary])
+	owner.compose_manager.sort_containers_by_dependencies.return_value = [task, ordinary]
+	with patch.object(dcb, "manager", return_value=owner), patch.object(dcb, "send_message", return_value=None) as send:
+		for action in (dcb.run_compose_project, dcb.stop_compose_project, dcb.restart_compose_project, dcb.delete_compose_project):
+			action("demo", host_id="h_local")
+		assert any("Swarm" in call.kwargs["message"] for call in send.call_args_list)
+	for mutation in (task.start, task.stop, task.restart, task.remove):
+		mutation.assert_not_called()
+	assert ordinary.start.call_count == ordinary.stop.call_count == 2
+	ordinary.remove.assert_called_once_with(force=True)
+
+
+def test_manual_and_automatic_updates_leave_swarm_tasks_untouched():
+	owner = dcb.DockerManager(dcb.host_registry.local_host_id())
+	owner.client = MagicMock()
+	task = _container("swarm-task", "running")
+	task.labels = {"com.docker.swarm.service.id": "service-id", dcb.LABEL_AUTO_UPDATE: "true"}
+	owner.client.containers.get.return_value = task
+	ref = dcb.container_ref(owner.host_id, task)
+	with patch.object(dcb, "manager", return_value=owner), patch.object(dcb, "runs_latest_image", return_value=False), \
+			patch.object(dcb, "perform_update") as recreate, patch.object(dcb, "update_containers") as batch, \
+			patch.object(dcb, "registry_update", return_value=(True, (None, None))) as check:
+		messages = []
+		dcb.update_container(ref, task.name, tag="latest", send=messages.append)
+		assert any("Swarm" in message and task.name in message for message in messages), messages
+		monitor = dcb.DockerUpdateMonitor()
+		monitor._auto_targets, monitor._decided, monitor._failed = [], 0, 0
+		assert monitor._check_host({"id": owner.host_id}, owner, False, [task]) == ([], False)
+		assert monitor._auto_targets == []
+		with patch.object(dcb, "find_live_container", return_value=(owner, task)):
+			monitor._auto_update([(owner.host_id, ref, task.name, dcb.LABEL_AUTO_UPDATE)])
+		check.assert_not_called()
+		recreate.assert_not_called()
+		batch.assert_not_called()
+
+
+def test_container_prune_preserves_swarm_tasks_and_removes_stopped_standalone_containers():
+	owner = dcb.DockerManager(dcb.host_registry.local_host_id())
+	client = MagicMock()
+	client.api.containers.return_value = [
+		{"Id": "task", "State": "exited", "Labels": {"com.docker.swarm.task": ""}, "SizeRw": 500},
+		{"Id": "partial", "State": "exited", "Labels": {"com.docker.swarm.service.id": "service-id"}},
+		{"Id": "running", "State": "running", "Labels": {}},
+		{"Id": "ordinary", "State": "exited", "Labels": {}, "SizeRw": 100},
+	]
+	with patch.object(dcb.host_registry, "slow_client", return_value=client):
+		message, details, cleaned = owner.prune_containers()
+	assert cleaned and "100.0 B" in message and "Swarm" in message, (message, details)
+	assert "ordinary" in details and "'task'" not in details and "'partial'" not in details
+	client.containers.prune.assert_not_called()
+	client.api.remove_container.assert_called_once_with("ordinary")
 
 
 def test_a_scheduled_exec_hands_its_setting_to_the_result():
@@ -9164,3 +9259,97 @@ def test_a_schedule_question_remembers_where_it_was_opened_from():
 		dcb.clear_reply_context()
 		dcb.message_queue.add_message = original
 
+
+
+def test_listing_aliases_cannot_redirect_a_typed_mutation_across_hosts():
+	from unittest.mock import patch
+
+	original = store.get("listing_aliases")
+	store.set("listing_aliases", {
+		"containers": {"h_local": {"web": "db"}, "h_nas": {"backup": "prod:db"}},
+		"swarm": {"cluster": {"service": "swarm database"}},
+	})
+	try:
+		with patch.object(dcb, "resolve_container_argument", return_value=(None, None, [])) as resolve, \
+				patch.object(dcb, "send_message") as send, \
+				patch.object(dcb, "delete_message"), \
+				patch.object(dcb, "hand_over_start_menu"), \
+				patch.object(dcb.host_registry, "find_by_alias", side_effect=lambda name: {
+					"local": {"id": "h_local"}, "nas": {"id": "h_nas"}, "prod": {"id": "h_other"},
+				}.get(name)):
+			for argument in ("db", "local:db", "prod:db", "SWARM database"):
+				_type_command(f"/restart {argument}", [], [], [])
+			resolve.assert_not_called()
+			assert send.call_count == 4
+			assert all(call.kwargs["message"] == dcb.get_text("listing_alias_requires_canonical")
+					   for call in send.call_args_list)
+
+			_type_command("/restart nas:db", [], [], [])
+			_type_command("/logs db", [], [], [])
+			assert [call.args for call in resolve.call_args_list] == [("nas:db",), ("db",)]
+	finally:
+		store.set("listing_aliases", original)
+
+
+def test_listing_aliases_disambiguate_second_order_collisions_and_normalize_metadata():
+	from html import unescape
+	from formatting import list_labels, render_swarm_services
+	from swarm import Service
+
+	labels = list_labels([
+		("a", "App", "a"),
+		("b", "App", "b"),
+		("c", "App (a)", "c"),
+	])
+	assert len(set(labels.values())) == 3 and "App (a) (c)" == labels["c"]
+
+	row = Service("svc", "stack_web", "web", "Ops<&>\n\x00\u202eBackup", 1, 1, "healthy")
+	lines = render_swarm_services("cluster", [row], {}).splitlines()
+	assert len(lines) == 3
+	assert "Ops&lt;&amp;&gt; Backup" in lines[1]
+	assert all("\x00" not in line and "\u202e" not in line for line in lines)
+	assert "web (stack_web)" in unescape(lines[2])
+
+
+def test_swarm_manual_commands_and_callbacks_reach_the_mutation_guard():
+	import callbacks
+	import commands
+
+	task = _container("task-command", "running")
+	task.labels = {"com.docker.swarm.task.id": "task"}
+	owner = dcb.DockerManager(dcb.host_registry.local_host_id(), client=MagicMock())
+	owner.client.containers.get.return_value = task
+	ref = dcb.container_ref(owner.host_id, task)
+	context = types.SimpleNamespace(containerId=ref, containerName=task.name, multiAction=None,
+									hostId=owner.host_id)
+	with patch.object(dcb, "manager_for", return_value=owner), \
+			patch.object(dcb, "send_message", return_value=None) as send:
+		for command in (commands.cmd_run, commands.cmd_stop, commands.cmd_restart):
+			command(container_id=ref, container_name=task.name)
+		for callback in (callbacks.cb_run, callbacks.cb_stop, callbacks.cb_restart, callbacks.cb_delete):
+			callback(context)
+		assert sum("Swarm" in str(call) for call in send.call_args_list) >= 7
+	for operation in (task.start, task.stop, task.restart, task.remove):
+		operation.assert_not_called()
+
+
+def test_container_cleanup_reports_individual_denials_and_partial_success():
+	import docker.errors
+	owner = dcb.DockerManager(dcb.host_registry.local_host_id(), client=MagicMock())
+	client = MagicMock()
+	ordinary = {"Id": "ordinary", "State": "exited", "Labels": {}}
+	task = {"Id": "task", "State": "exited", "Labels": {"com.docker.swarm.task": ""}}
+	for partial in (False, True):
+		client.reset_mock()
+		client.api.containers.return_value = [task, ordinary] + ([{**ordinary, "Id": "second"}] if partial else [])
+		client.api.remove_container.side_effect = [docker.errors.APIError("403 private credentials")] + ([None] if partial else [])
+		with patch.object(dcb.host_registry, "slow_client", return_value=client):
+			message, details, cleaned = owner.prune_containers()
+		assert details is None and cleaned == partial
+		assert "private credentials" not in message and "Swarm" in message
+		assert "1" in message
+		if partial:
+			assert "1" in message
+		assert client.api.remove_container.call_args_list == [((item["Id"],),)
+				for item in ([ordinary, {**ordinary, "Id": "second"}] if partial else [ordinary])]
+		client.containers.prune.assert_not_called()

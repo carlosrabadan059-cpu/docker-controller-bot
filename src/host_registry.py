@@ -53,6 +53,10 @@ DEFAULT_TIMEOUT_SECONDS = 30
 # thirty seconds, so waiting that long only delays finding out the host is down.
 PROBE_TIMEOUT_SECONDS = 5
 
+# Swarm reads have their own connection so inventory cannot delay reachability
+# probes or Docker actions, especially when an SSH transport is shared.
+SWARM_TIMEOUT_SECONDS = 2
+
 # What a prune waits for. Far longer, because the daemon cancels a prune the
 # moment the client hangs up: on a slow disk with gigabytes of old images the
 # working timeout cut every attempt short, nothing was ever freed and the next
@@ -132,6 +136,7 @@ _probe_results = {}
 # their timeout, and sharing a cache would mean whichever ran first decided how
 # long every later operation waits.
 _probe_clients = {}
+_swarm_clients = {}
 # Clients for operations that legitimately take minutes. Cached apart for the
 # same reason as the probe ones.
 _slow_clients = {}
@@ -822,6 +827,21 @@ def probe_client(host_id):
 	return _cached_client(_probe_clients, entry, timeout=PROBE_TIMEOUT_SECONDS)
 
 
+def swarm_client(host_id, working_client):
+	"""Short-timeout inventory client for the same daemon as the local list."""
+	entry = host(host_id)
+	if entry is None or entry.get("paused"):
+		raise HostUnavailable(host_id, "host is unavailable for Swarm inventory")
+	with _lock:
+		if _clients.get(host_id, (None, None))[1] is not working_client:
+			raise HostUnavailable(host_id, "the Docker connection changed during the listing")
+	inventory = _cached_client(_swarm_clients, entry, timeout=SWARM_TIMEOUT_SECONDS)
+	with _lock:
+		if _clients.get(host_id, (None, None))[1] is not working_client:
+			raise HostUnavailable(host_id, "the Docker connection changed during the listing")
+	return inventory
+
+
 def slow_client(host_id):
 	"""
 	A long-timeout client for `host_id`, for the operations that legitimately
@@ -914,11 +934,12 @@ def drop(host_id):
 	with _lock:
 		removed = _clients.pop(host_id, None)
 		probe = _probe_clients.pop(host_id, None)
+		swarm_inventory = _swarm_clients.pop(host_id, None)
 		slow = _slow_clients.pop(host_id, None)
 		updating = _update_clients.pop(host_id, None)
 	# Outside the lock: an ssh teardown is not instant, and nothing else needs
 	# to wait on it to look up a different host.
-	_close((removed, probe, slow, updating), host_id)
+	_close((removed, probe, swarm_inventory, slow, updating), host_id)
 	if removed:
 		debug(f"Dropped the cached client for host {host_id}")
 
@@ -1360,9 +1381,10 @@ def reset():
 	"""Drops every cached client. For tests, and after a settings reload."""
 	with _lock:
 		discarded = (list(_clients.items()) + list(_probe_clients.items()) + list(_slow_clients.items())
-					 + list(_update_clients.items()))
+					 + list(_update_clients.items()) + list(_swarm_clients.items()))
 		_clients.clear()
 		_probe_clients.clear()
+		_swarm_clients.clear()
 		_slow_clients.clear()
 		_update_clients.clear()
 	for host_id, entry in discarded:

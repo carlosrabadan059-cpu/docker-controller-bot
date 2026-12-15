@@ -27,6 +27,7 @@ from croniter import croniter
 from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 import core
+import container_listing
 import host_registry
 import store
 from callback_registry import callback
@@ -136,7 +137,9 @@ def forget_run(task_id):
 
 def record_exec(task_id, result):
 	"""Notes how a scheduled command ended, once it has: `result` is what execute_command hands back."""
-	if result is None:
+	if isinstance(result, core.SwarmTaskOperation):
+		record_run(task_id, "skipped", "error_swarm_task_operation", html.escape(str(result)))
+	elif result is None:
 		record_run(task_id, "failed", "schedule_reason_error")
 	elif result[1] in (0, None):
 		record_run(task_id, "ok")
@@ -423,7 +426,8 @@ def containers():
 	return [[entry["id"], container.name]
 			for entry, _owner, listed in core.hosts_with_containers()
 			for container in listed
-			if not core.is_own_container(entry["id"], container.id, container.name)]
+			if not container_listing.is_swarm_task(container)
+			and not core.is_own_container(entry["id"], container.id, container.name)]
 
 
 def container_markup(state):
@@ -1004,6 +1008,9 @@ class Scheduler:
 			# which answer None when it went well.
 			failure = getattr(core, action)(reference, task["container"], from_schedule=True)
 			return ("failed", "schedule_reason_error") if failure else ("ok", None)
+		except core.SwarmTaskOperation as e:
+			debug(f"Schedule {task['name']} skipped: {e} is a Swarm task")
+			return "skipped", "error_swarm_task_operation", html.escape(str(e))
 		except host_registry.HostUnavailable as e:
 			# Skipped for this run only, and said once per outage: a task every
 			# minute against a machine down for an hour would be sixty messages.
@@ -1049,6 +1056,8 @@ class Scheduler:
 		if missing:
 			warning(f"Schedule {task['name']} skipped: container {container_name} is not on {host}")
 			return None
+		if container_listing.is_swarm_task(container):
+			raise core.SwarmTaskOperation(container_name)
 		return core.container_ref(host, container)
 
 	def _queue_prune(self, owner, task):

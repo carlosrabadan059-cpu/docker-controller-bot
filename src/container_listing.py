@@ -146,3 +146,27 @@ def list_containers(client, all=False, filters=None, where=""):
 	debug(f"Using the container list for {where or 'the host'}: {total} containers in one request, "
 			f"{inspected} inspected for a moved image tag, {total - inspected} individual lookups avoided")
 	return containers
+
+
+def swarm_task_identity(container):
+	"""Swarm service and task IDs carried by a local container listing."""
+	labels = container.labels
+	if not isinstance(labels, dict):
+		return "", ""
+	service = labels.get("com.docker.swarm.service.id")
+	task = labels.get("com.docker.swarm.task.id")
+	return service if isinstance(service, str) else "", task if isinstance(task, str) else ""
+
+
+_SWARM_TASK_LABELS = frozenset(f"com.docker.swarm.{field}" for field in (
+	"task", "task.id", "task.name", "node.id", "service.id", "service.name",
+))
+
+
+def has_swarm_task_labels(labels):
+	"""Recognize the Docker task markers even when only one is present or its value is empty."""
+	return isinstance(labels, dict) and not _SWARM_TASK_LABELS.isdisjoint(labels)
+
+
+def is_swarm_task(container):
+	return has_swarm_task_labels(getattr(container, "labels", None))

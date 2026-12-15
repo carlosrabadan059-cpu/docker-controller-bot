@@ -20,6 +20,7 @@ import time
 import uuid
 import migration
 import store
+import swarm
 import telemetry
 import unraid
 from config import *
@@ -33,6 +34,7 @@ from telebot.types import InlineKeyboardMarkup
 from compose_generator import ComposeGenerator
 from formatting import (
 	EVENT_LOG_LINES, by_host, render_container_info, comparison_body, container_line, day_and_time, describe_exit_code, human_duration, log_excerpt, release_notes_url, telegram_head, telegram_tail, version_lines,
+	list_labels, listing_line, render_swarm_services,
 )
 from docker_update import container_platform, extract_container_config, image_repository, image_version, perform_update, pull_checked, stop_container, updates_in_progress
 from docker_compose_manager import (
@@ -280,6 +282,39 @@ def through(client, container):
 		return container
 
 
+def swarm_task_refusal(container_name):
+	return get_text("error_swarm_task_operation", html.escape(str(container_name)))
+
+
+class SwarmTaskOperation(Exception):
+	"""The container is controlled by a Swarm service."""
+
+
+def _prune_standalone_containers(client):
+	# Moby excludes a combination of negative labels only if ALL are present.
+	# Work by immutable container ID so a single task marker is sufficient.
+	report = {"ContainersDeleted": [], "SpaceReclaimed": 0, "SwarmTasksSkipped": 0, "DeletionFailures": 0}
+	for container in client.api.containers(all=True, size=True):
+		if container.get("State") not in ("created", "exited", "dead"):
+			continue
+		if container_listing.has_swarm_task_labels(container.get("Labels")):
+			report["SwarmTasksSkipped"] += 1
+			continue
+		container_id = container["Id"]
+		try:
+			# Docker refuses a non-forced removal if the container started since it was listed.
+			client.api.remove_container(container_id)
+		except docker.errors.NotFound:
+			continue
+		except docker.errors.APIError as e:
+			report["DeletionFailures"] += 1
+			warning(f"Could not prune container {container_id}: Docker rejected the removal")
+			continue
+		report["ContainersDeleted"].append(container_id)
+		report["SpaceReclaimed"] += max(0, container.get("SizeRw") or 0)
+	return report
+
+
 class DockerManager:
 	"""
 	Every Docker operation, against one host.
@@ -290,9 +325,10 @@ class DockerManager:
 	pass along.
 	"""
 
-	def __init__(self, host_id=None, client=None):
+	def __init__(self, host_id=None, client=None, inventory_client=None):
 		self.host_id = host_id or host_registry.local_host_id()
 		self.client = client or host_registry.client(self.host_id)
+		self.inventory_client = inventory_client
 		self.compose_manager = ComposeProjectManager(self.client, where=self.alias)
 
 	@property
@@ -411,6 +447,8 @@ class DockerManager:
 			if is_own_container(self.host_id, container_id, container_name):
 				return get_text("error_can_not_do_that")
 			container = self.client.containers.get(container_id)
+			if container_listing.is_swarm_task(container):
+				return swarm_task_refusal(container_name)
 			stop_container(container)
 			# Send confirmation only for manual commands when the event monitor
 			# will not: muted, or a container whose notifications leave this out
@@ -426,6 +464,8 @@ class DockerManager:
 			if is_own_container(self.host_id, container_id, container_name):
 				return get_text("error_can_not_do_that")
 			container = self.client.containers.get(container_id)
+			if container_listing.is_swarm_task(container):
+				return swarm_task_refusal(container_name)
 			container.restart()
 			# Send confirmation only for manual commands when the event monitor
 			# will not: muted, or a container whose notifications leave this out
@@ -441,6 +481,8 @@ class DockerManager:
 			if is_own_container(self.host_id, container_id, container_name):
 				return get_text("error_can_not_do_that")
 			container = self.client.containers.get(container_id)
+			if container_listing.is_swarm_task(container):
+				return swarm_task_refusal(container_name)
 			container.start()
 			# Send confirmation only for manual commands when the event monitor
 			# will not: muted, or a container whose notifications leave this out
@@ -640,6 +682,9 @@ class DockerManager:
 		Uses docker_update module for the actual update logic.
 		"""
 		try:
+			container = self.client.containers.get(container_id)
+			if container_listing.is_swarm_task(container):
+				return swarm_task_refusal(container_name)
 			if is_own_container(self.host_id, container_id, container_name):
 				# Self-update: hand the job to the updater container.
 				#
@@ -671,7 +716,7 @@ class DockerManager:
 				# client first, so that a host that is gone still says so in
 				# thirty seconds rather than ten minutes.
 				client = self.update_client()
-				container = through(client, self.client.containers.get(container_id))
+				container = through(client, container)
 
 				# Extract all configuration from current container
 				config = extract_container_config(container, tag)
@@ -715,6 +760,8 @@ class DockerManager:
 		try:
 			client = self.update_client()
 			container = through(client, self.client.containers.get(container_id))
+			if container_listing.is_swarm_task(container):
+				return swarm_task_refusal(container_name)
 			config = extract_container_config(container, tag=None)
 			if config_overrides:
 				config.update(config_overrides)
@@ -791,6 +838,8 @@ class DockerManager:
 			if is_own_container(self.host_id, container_id, container_name):
 				return get_text("error_can_not_do_that")
 			container = self.client.containers.get(container_id)
+			if container_listing.is_swarm_task(container):
+				return swarm_task_refusal(container_name)
 			container_is_running = container.status in ['running', 'restarting', 'paused', 'created']
 			if container_is_running:
 				debug(f"Container {container_name} is running. It will be stopped.")
@@ -811,8 +860,8 @@ class DockerManager:
 	# removed anything, which a scheduled prune set to report only failures or
 	# output needs, and the details, already text, no longer tell.
 	def prune_containers(self):
-		return self._prune("containers", "prune_containers", "error_prune_containers", lambda docker_client: docker_client.containers.prune(),
-							"docker container prune -f", reclaims=True)
+		return self._prune("containers", "prune_containers", "error_prune_containers", _prune_standalone_containers,
+							None, reclaims=True)
 
 	def prune_images(self):
 		return self._prune("images", "prune_images", "error_prune_images", lambda docker_client: docker_client.images.prune(filters={'dangling': False}),
@@ -853,20 +902,27 @@ class DockerManager:
 			connection = self.client
 		try:
 			pruned = run(connection)
+			skipped = (pruned or {}).get("SwarmTasksSkipped", 0)
+			note = f'\n{get_text("prune_swarm_tasks_skipped", skipped)}' if skipped else ""
 			cleaned = _pruned_anything(pruned)
+			failures = (pruned or {}).get("DeletionFailures", 0)
+			if failures:
+				return get_text("prune_container_failures", len(pruned["ContainersDeleted"]), failures) + note, None, cleaned
 			if not cleaned:
 				# Said as what it is, with no file: "removed, 0 B freed" read
 				# as if there had been something to remove.
 				debug(f"Nothing to prune in {collection}: [{str(pruned)}]")
-				return get_text("prune_nothing", get_text(f"button_{collection}")), "", False
+				return get_text("prune_nothing", get_text(f"button_{collection}")) + note, "", False
 			if not reclaims:
 				debug(f"Deleted: [{str(pruned)}]")
 				return get_text(done_key), str(pruned), cleaned
 			file_size_bytes = sizeof_fmt((pruned or {}).get('SpaceReclaimed') or 0)
 			debug(f"Deleted: [{str(pruned)}] - Space reclaimed: {str(file_size_bytes)}")
-			return get_text(done_key, str(file_size_bytes)), str(pruned), cleaned
+			return get_text(done_key, str(file_size_bytes)) + note, str(pruned), cleaned
 		except requests.exceptions.Timeout as e:
 			error(f"Docker did not finish pruning {collection} in time, so it cancelled it. Error: [{e}]")
+			if command is None:
+				return get_text(error_key), None, False
 			return get_text("error_prune_timeout", str(host_registry.SLOW_TIMEOUT_SECONDS // 60), command), None, False
 		except docker.errors.APIError as e:
 			# The daemon runs one prune at a time. A scheduled one and a /prune
@@ -892,6 +948,8 @@ class DockerManager:
 		"""
 		try:
 			container = self.client.containers.get(container_id)
+			if container_listing.is_swarm_task(container):
+				raise SwarmTaskOperation(container_name)
 			# Some minimal/distroless images do not ship a shell.
 			# Try common shells first and, if none is available, run the command directly.
 			for exec_command in (['sh', '-c', command], ['bash', '-c', command]):
@@ -908,6 +966,8 @@ class DockerManager:
 				direct_command = command
 			result = container.exec_run(direct_command)
 			return self._decode_exec_output(result)
+		except SwarmTaskOperation:
+			raise
 		except Exception as e:
 			error(f"Error executing command [{command}] in container {container_name}. Error: [{e}]")
 			return None
@@ -960,7 +1020,7 @@ def manager(host_id=None):
 		existing = _managers.get(host_id)
 		if existing is not None and existing.client is current:
 			return existing
-	built = DockerManager(host_id, client=current)
+	built = DockerManager(host_id, client=current, inventory_client=host_registry.swarm_client)
 	with _managers_lock:
 		existing = _managers.get(host_id)
 		if existing is not None and existing.client is current:
@@ -2397,6 +2457,9 @@ class DockerUpdateMonitor:
 			if container is None:
 				debug(f"Auto-update of {name} skipped: it is gone since the check")
 				continue
+			if container_listing.is_swarm_task(container):
+				debug(f"Auto-update of {name} skipped: Swarm task")
+				continue
 			# Asked again: a tap from "tell me" to "do not check" goes through
 			# "update on its own", and the check may have passed by just then.
 			if update_mode(owner.host_id, container.name, container.labels)[0] != "auto":
@@ -2451,6 +2514,9 @@ class DockerUpdateMonitor:
 		# of that image's containers do not ask again in the same pass.
 		pulled = {}
 		for container in containers:
+			if container_listing.is_swarm_task(container):
+				self._decided += 1
+				continue
 			if (container.status == "exited" or container.status == "dead") and not store.get("bot.check_update_stopped_containers"):
 				debug(f"Ignoring update check for container {container.name} (stopped)")
 				self._decided += 1
@@ -4300,6 +4366,11 @@ def command_controller(message):
 	if comando in COMMAND_PICKERS:
 		argument = " ".join(message.text.split()[1:])
 		if argument:
+			if comando in {"/run", "/stop", "/restart", "/delete", "/exec", "/changetag"}:
+				host_id, canonical = split_container_argument(argument)
+				if store.listing_alias_conflicts(argument, host_id, canonical):
+					send_message(message=get_text("listing_alias_requires_canonical"))
+					return
 			# Searched across every host. Names rarely repeat between machines,
 			# and when they do the user is asked rather than guessed at.
 			container_id, container_name, candidates = resolve_container_argument(argument)
@@ -4677,6 +4748,16 @@ def _tell_bot_skipped(host_id, own):
 		send_message(message=f'{get_text("project_bot_skipped", html.escape(container.name))}{host_suffix(host_id)}')
 
 
+def _without_swarm_tasks(containers, report):
+	allowed = []
+	for container in containers:
+		if container_listing.is_swarm_task(container):
+			report(swarm_task_refusal(container.name))
+		else:
+			allowed.append(container)
+	return allowed
+
+
 def _execute_compose_project_action(action, project_name, show_extended=True, host_id=None):
 	"""
 	Generic function to execute compose project actions (run, stop, restart).
@@ -4706,8 +4787,11 @@ def _execute_compose_project_action(action, project_name, show_extended=True, ho
 		return
 
 	# Get containers sorted by dependencies
-	containers = project_info.containers
-	sorted_containers = owner.compose_manager.sort_containers_by_dependencies(containers)
+	containers = _without_swarm_tasks(project_info.containers, lambda message: send_message(message=f"{label}{message}"))
+	if project_info.containers and not containers:
+		return
+	sorted_containers = [c for c in owner.compose_manager.sort_containers_by_dependencies(containers)
+					 if not container_listing.is_swarm_task(c)]
 	own = []
 	if action in ('restart', 'stop'):
 		sorted_containers, own = without_the_bot(host_id, sorted_containers)
@@ -4988,6 +5072,8 @@ def _restart_dependents(owner, dependents, updated_service_name, new_parent_cont
 	def was_running(container):
 		return running_before is None or container.id in running_before
 
+	dependents = _without_swarm_tasks(dependents, send_fn)
+
 	new_parent_id = new_parent_container.id if new_parent_container is not None else None
 	namespace_overrides = {}
 	for container in dependents:
@@ -5255,6 +5341,11 @@ def perform_container_update(container_id, container_name, tag=None, send_fn=Non
 	except Exception as e:
 		debug(f"Could not pre-fetch Compose info for {container_name}: {e}")
 
+	if container_listing.is_swarm_task(container_obj):
+		result = swarm_task_refusal(container_name)
+		send_fn(f"{host_label(host_id)}{result}")
+		return UpdateOutcome(False, result, swarm_task=True)
+
 	# What was running before anything is touched: the dependents restarted
 	# afterwards are those, and not the ones the user had stopped. Listed
 	# sparse — the state is in the listing itself, without an inspect each.
@@ -5305,6 +5396,7 @@ class UpdateOutcome:
 	result: str
 	old_version: Optional[str] = None
 	new_version: Optional[str] = None
+	swarm_task: bool = False
 
 	def __iter__(self):
 		return iter((self.ok, self.result))
@@ -5441,6 +5533,7 @@ def _recreate_namespace_sharers(owner, old_parent_id, new_parent_container, send
 	sharers = [c for c in containers
 				if any(((c.attrs.get('HostConfig') or {}).get(field) or '') in old_refs
 						for field, _ in _NAMESPACE_HOSTCONFIG_FIELDS)]
+	sharers = _without_swarm_tasks(sharers, send_fn)
 	if not sharers:
 		return
 	names = [c.name for c in sharers] + [f"{c.name}_old" for c in sharers]
@@ -5663,6 +5756,8 @@ def _update_containers_quietly(targets, tag=None, send=None, up_to_date=(), miss
 		if outcome.ok:
 			updated.append((host_id, name, (outcome.old_version, outcome.new_version)))
 		else:
+			if outcome.swarm_task:
+				send(f"{host_label(host_id)}{outcome.result}")
 			failed.append((host_id, name, (None, None)))
 
 	# Deleted and sent anew rather than edited into the summary: an edit makes
@@ -5758,7 +5853,10 @@ def delete_compose_project(project_name, host_id=None):
 		return
 
 	# Get the project's containers, never the bot's own
-	containers, own = without_the_bot(host_id, project_info.containers)
+	containers = _without_swarm_tasks(project_info.containers, lambda message: send_message(message=f"{label}{message}"))
+	if project_info.containers and not containers:
+		return
+	containers, own = without_the_bot(host_id, containers)
 	container_count = len(containers)
 
 	# The progress line, gone when the work is done, as for the other project actions
@@ -6647,6 +6745,8 @@ def execute_command(containerId, containerName, command, show_output=True, wait=
 			try:
 				result = manager_for(containerId).execute_command(
 					container_id=ref_id(containerId), container_name=containerName, command=command)
+			except SwarmTaskOperation as e:
+				result = e
 			except Exception as e:
 				error(f"Error executing command [{command}] in container {containerName}. Error: [{e}]")
 				result = None
@@ -6685,6 +6785,9 @@ def _send_exec_result(containerId, containerName, command, result, only_failures
 	something is wrong sent a "ran correctly" each time.
 	"""
 	label = host_label(ref_host(containerId))
+	if isinstance(result, SwarmTaskOperation):
+		send_message(message=f"{label}{swarm_task_refusal(containerName)}")
+		return
 	if result is None:
 		send_message(message=f'{label}{get_text("error_executing_command_container", html.escape(command), containerName)}')
 		return
@@ -7402,6 +7505,16 @@ def find_containers_by_name(container_name, host_id=None):
 	return matches
 
 
+def split_container_argument(text):
+	"""Read the optional host qualifier without treating display aliases as targets."""
+	if CONTAINER_REF_SEPARATOR in text:
+		prefix, _, remainder = text.partition(CONTAINER_REF_SEPARATOR)
+		host = host_registry.find_by_alias(prefix)
+		if host is not None and remainder:
+			return host["id"], remainder.strip()
+	return None, text
+
+
 def resolve_container_argument(argument):
 	"""
 	Turns what someone typed after a command into a container reference.
@@ -7421,12 +7534,7 @@ def resolve_container_argument(argument):
 	if not text:
 		return None, None, []
 
-	host_id = None
-	if CONTAINER_REF_SEPARATOR in text:
-		prefix, _, remainder = text.partition(CONTAINER_REF_SEPARATOR)
-		host = host_registry.find_by_alias(prefix)
-		if host is not None and remainder:
-			host_id, text = host["id"], remainder.strip()
+	host_id, text = split_container_argument(text)
 
 	missing = []
 	if host_id:
@@ -8447,6 +8555,8 @@ def display_containers(containers, host_id=None):
 	project_containers = {}  # {project_name: [containers]}
 	standalone_containers = []
 	pending_updates = 0
+	aliases = store.listing_aliases("containers", host_id or host_registry.local_host_id())
+	visible_names = {}
 
 	for container in containers:
 		# Read labels directly for better performance
@@ -8455,7 +8565,7 @@ def display_containers(containers, host_id=None):
 		service_name = labels.get('com.docker.compose.service')
 
 		# Cache the info
-		container_info_cache[container.id] = (project_name, service_name)
+		container_info_cache[container.id] = service_name
 
 		# Cache update status
 		has_update = update_available(container, host_id)
@@ -8481,6 +8591,14 @@ def display_containers(containers, host_id=None):
 	for project_name in single_container_projects:
 		del project_containers[project_name]
 
+	# Resolve presentation names only after single-container projects are
+	# moved out of their Compose group.
+	for members in [standalone_containers, *project_containers.values()]:
+		grouped = members is not standalone_containers
+		names = ((c.id, aliases.get(c.name) or (container_info_cache[c.id] if grouped else None)
+				  or c.name, c.name if c.name in aliases else None) for c in members)
+		visible_names.update(list_labels(names))
+
 	# Build summary with project count
 	project_count = len(project_containers)
 	result = f"📊 <b>{get_text('containers')}:</b> {total_containers}\n"
@@ -8505,7 +8623,7 @@ def display_containers(containers, host_id=None):
 
 	# Show bot container first if present
 	if bot_container:
-		result += f"🐳 {get_status_emoji(bot_container.status, bot_container.name, bot_container, host_id)} {bot_container.name}"
+		result += f"🐳 {get_status_emoji(bot_container.status, bot_container.name, bot_container, host_id)} {visible_names[bot_container.id]}"
 		if update_cache[bot_container.id]:
 			result += " ⬆️"
 		result += "\n"
@@ -8517,17 +8635,12 @@ def display_containers(containers, host_id=None):
 	for project_name in sorted(project_containers.keys()):
 		project_conts = project_containers[project_name]
 		container_count = len(project_conts)
-		result += f"📦 {html.escape(project_name)} ({get_text('compose_project_containers', container_count)})\n"
+		result += f"📦 {html.escape(listing_line(project_name))} ({get_text('compose_project_containers', container_count)})\n"
 
 		# Sort containers within project: running first, then stopped (all alphabetically)
 		sorted_project_conts = sort_containers_by_priority(project_conts)
 		for container in sorted_project_conts:
-			# Use cached info, fall back to container name when the compose
-			# service label is missing (e.g. Nextcloud AIO spawns siblings
-			# tagged only with the project label, no service label).
-			_, service_name = container_info_cache[container.id]
-			display_name = service_name or container.name
-			result += f"  {get_status_emoji(container.status, container.name, container, host_id)} {html.escape(display_name)}"
+			result += f"  {get_status_emoji(container.status, container.name, container, host_id)} {visible_names[container.id]}"
 			if update_cache[container.id]:
 				result += " ⬆️"
 			result += "\n"
@@ -8537,7 +8650,7 @@ def display_containers(containers, host_id=None):
 	if other_standalone:
 		sorted_standalone = sort_containers_by_priority(other_standalone)
 		for container in sorted_standalone:
-			result += f"🐳 {get_status_emoji(container.status, container.name, container, host_id)} {container.name}"
+			result += f"🐳 {get_status_emoji(container.status, container.name, container, host_id)} {visible_names[container.id]}"
 			if update_cache[container.id]:
 				result += " ⬆️"
 			result += "\n"
@@ -8559,7 +8672,7 @@ def pending_updates():
 		# machines, and the host is the coarser grouping. Parallel listing,
 		# so a hung host degrades this instead of holding it for its timeout.
 		for container in sort_containers_by_priority(containers, entry["id"]):
-			if update_available(container, entry["id"]):
+			if not container_listing.is_swarm_task(container) and update_available(container, entry["id"]):
 				pending.append([container_ref(entry["id"], container), container.name])
 	return pending
 
@@ -9054,7 +9167,7 @@ def runs_latest_image(ref, name):
 	the cache is told so.
 	"""
 	owner, container = find_live_container(ref, name)
-	if container is None:
+	if container is None or container_listing.is_swarm_task(container):
 		return False
 	try:
 		image_with_tag = container.attrs['Config']['Image']
@@ -9210,37 +9323,55 @@ def delete_companions(chat_id, message_id):
 
 
 def display_all_hosts(comando=""):
-	"""
-	The container listing for every host, one section each.
-
-	Rendering per host and stitching the sections together, rather than
-	threading a host through the renderer, keeps the single-host output
-	byte-identical to what it has always been.
-	"""
-	if host_registry.is_single_host():
+	"""Render local inventories, plus the read-only Swarm view for /list."""
+	single = host_registry.is_single_host()
+	if single:
 		host_id = host_registry.local_host_id()
 		try:
-			containers = manager(host_id).list_containers(comando=comando)
+			owner = manager(host_id)
+			containers = owner.list_containers(comando=comando)
 		except host_registry.HostUnavailable as e:
 			return get_text("list_host_unreachable", host_alias(host_id), html.escape(str(e.reason)))
 		except Exception as e:
-			# A daemon can build a client and then fail the very next call —
-			# a Docker that is restarting does exactly that. Catching only
-			# HostUnavailable left /list raising on the commonest setup there
-			# is: a single host, mid-restart.
 			warning(f"Could not list containers on {host_alias(host_id)}: {e}")
 			disconnect_host(host_id)
 			return get_text("list_host_unreachable", host_alias(host_id), html.escape(str(e)))
-		return display_containers(containers, host_id)
+		sections = [({"id": host_id}, owner, containers)]
+	else:
+		sections = hosts_with_containers(comando)
 
-	sections = hosts_with_containers(comando)
+	view = swarm.Inventory()
+	if comando.split("@", 1)[0] == "/list":
+		providers = {entry["id"]: getattr(owner, "inventory_client", None)
+					 for entry, owner, _ in sections}
+
+		def inventory_client(host_id, working_client):
+			provider = providers[host_id]
+			return provider(host_id, working_client) if provider else working_client
+
+		view = swarm.inventory({entry["id"]: (getattr(owner, "client", None), containers)
+								for entry, owner, containers in sections},
+							   client_for_host=inventory_client,
+							   complete_hosts={entry["id"] for entry, _, _ in sections})
 	rendered = []
 	for entry, _, containers in sections:
-		body = display_containers(containers, entry["id"]) if containers else get_text("list_host_empty")
-		rendered.append(f'{get_text("list_host_header", host_alias(entry["id"]))}\n{body}')
+		host_id = entry["id"]
+		folded = view.folded.get(host_id)
+		visible = [c for c in containers if c.id not in folded] if folded else containers
+		body = display_containers(visible, host_id) if visible or single else get_text("list_host_empty")
+		if host_id in view.partial:
+			body += "\n" + get_text("swarm_partial")
+		header = "" if single else get_text("list_host_header", host_alias(host_id)) + "\n"
+		rendered.append(header + body)
 
-	for entry in unreachable_hosts(sections):
-		rendered.append(get_text("list_host_unreachable", host_alias(entry["id"]), ""))
+	if not single:
+		for entry in unreachable_hosts(sections):
+			rendered.append(get_text("list_host_unreachable", host_alias(entry["id"]), ""))
+
+	for cluster_id, services in view.clusters.items():
+		if services:
+			rendered.append(render_swarm_services(
+				cluster_id, services, store.listing_aliases("swarm", cluster_id)))
 
 	return "\n\n".join(rendered) if rendered else get_text("error_no_containers_available")
 

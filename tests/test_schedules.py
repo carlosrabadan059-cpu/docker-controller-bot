@@ -1115,6 +1115,22 @@ def test_a_task_acts_on_its_container_on_its_own_host_and_nowhere_else():
 	_clear()
 
 
+def test_existing_schedules_skip_a_swarm_task_and_record_the_reason():
+	_clear()
+	container = tb._container("task", "running")
+	container.labels = {"com.docker.swarm.task": ""}
+	scheduler = schedules.Scheduler()
+	with Fleet(containers={"h_nas": ["task"]}) as fleet, Chat(), Recorder() as recorder:
+		fleet._named = lambda owner, name: container
+		for action in ("run", "stop", "restart", "exec"):
+			fields = {"command": "true", "show_output": True} if action == "exec" else {}
+			task = _task(name=action, action=action, container="task", host="h_nas", **fields)
+			assert scheduler.run_task(task) == "skipped"
+			assert "Swarm" in schedules.last_run_text(task)
+		assert recorder.actions() == []
+	_clear()
+
+
 def test_a_paused_host_is_skipped_quietly():
 	"""It is coming back on purpose: neither switched off nor announced on every run."""
 	_clear()
@@ -1510,3 +1526,22 @@ def test_the_spring_clock_change_does_not_skip_the_lost_hour():
 	scheduler._last_minute = dt.datetime(2026, 1, 10, 1, 59)
 	assert scheduler._minutes_due(dt.datetime(2026, 1, 10, 3, 0)) == [dt.datetime(2026, 1, 10, 3, 0)], \
 		"una hora de verdad sigue siendo un hueco que no se repite"
+
+
+def test_scheduled_container_cleanup_records_total_and_partial_failures():
+	from unittest.mock import patch, MagicMock
+	import docker.errors
+
+	client = MagicMock()
+	owner = dcb.DockerManager(dcb.host_registry.local_host_id(), client=client)
+	task = {"id": "prune-denied", "prune_type": "containers", "show_output": SHOW_OUTPUT_FAILURES}
+	for partial in (False, True):
+		client.api.containers.return_value = [{"Id": "denied", "State": "exited", "Labels": {}}] + (
+			[{"Id": "allowed", "State": "exited", "Labels": {}}] if partial else [])
+		client.api.remove_container.side_effect = [docker.errors.APIError("403 private credentials")] + ([None] if partial else [])
+		with patch.object(dcb.host_registry, "slow_client", return_value=client), \
+				patch.object(schedules, "record_run") as record, \
+				patch.object(dcb, "send_message") as send:
+			schedules.Scheduler()._run_prune(owner, task)
+			record.assert_called_once_with("prune-denied", "failed", "schedule_reason_error")
+			assert "private credentials" not in send.call_args.kwargs["message"]

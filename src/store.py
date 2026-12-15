@@ -62,6 +62,7 @@ DEFAULTS = {
 	# How the bot treats each container, by host id and then container name:
 	# {"h_xxxx": {"jellyfin": {"updates": "auto"}}}. See container_update_mode.
 	"containers": {},
+	"listing_aliases": {},
 }
 
 STATE_DEFAULTS = {
@@ -460,6 +461,43 @@ def set(dotted_key, value):
 		return value
 
 
+def listing_aliases(kind, scope):
+	"""Presentation aliases keyed by host/container or cluster/service."""
+	return _listing_aliases_for(get("listing_aliases"), kind, scope)
+
+
+def _listing_aliases_for(aliases, kind, scope):
+	by_kind = aliases.get(kind) if isinstance(aliases, dict) else None
+	by_scope = by_kind.get(scope) if isinstance(by_kind, dict) else None
+	if not isinstance(by_scope, dict):
+		return {}
+	return {key: name.strip() for key, name in by_scope.items()
+			if isinstance(name, str) and 0 < len(name.strip()) <= 80 and name.isprintable()}
+
+
+def listing_alias_conflicts(argument, host_id, container_name):
+	"""Whether typed text can be mistaken for a presentation alias."""
+	def key(text):
+		return " ".join(text.split()).casefold()
+
+	aliases = get("listing_aliases")
+	if not isinstance(aliases, dict):
+		return False
+	typed, qualified = key(argument), key(container_name)
+	for kind in ("containers", "swarm"):
+		scopes = aliases.get(kind)
+		if not isinstance(scopes, dict):
+			continue
+		for scope in scopes:
+			for canonical, alias in _listing_aliases_for(aliases, kind, scope).items():
+				if kind == "containers" and canonical == alias:
+					continue
+				normalized = key(alias)
+				if normalized == typed or (kind == "containers" and scope == host_id and normalized == qualified):
+					return True
+	return False
+
+
 def toggle(dotted_key):
 	"""Inverts a boolean setting and returns the new value."""
 	with _lock:
@@ -812,9 +850,16 @@ def forget_host_containers(host_id):
 	"""
 	with _lock:
 		containers = _stored_containers()
-		if host_id not in containers:
+		aliases = _settings_document().get("listing_aliases")
+		by_host = aliases.get("containers") if isinstance(aliases, dict) else None
+		had_aliases = isinstance(by_host, dict) and host_id in by_host
+		if host_id not in containers and not had_aliases:
 			return False
-		del containers[host_id]
+		containers.pop(host_id, None)
+		if had_aliases:
+			del by_host[host_id]
+			if not by_host:
+				del aliases["containers"]
 		_flush("settings")
 		_forget_absence(lambda key: key.startswith(_update_key(host_id, "")))
 		return True

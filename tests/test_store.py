@@ -473,3 +473,39 @@ def test_hand_written_settings_of_the_wrong_shape_count_as_none():
 	assert store.reconcile_containers({"h_ok": ["plex"], "h_bad": ["x"]}, 100, 50) == []
 	assert store.state_get("containers_absent") == {}
 	shutil.rmtree(root, ignore_errors=True)
+
+
+def test_listing_aliases_persist_and_are_scoped_by_resource_identity():
+	root = fresh_root()
+	try:
+		assert store.listing_aliases("swarm", "cluster") == {}
+		store.set("listing_aliases", {
+			"swarm": {"cluster": {"service": "  <App>  ", "bad": ["bad"],
+								   "line": "two\nlines", "long": "x" * 81}},
+			"containers": {"h_local": {"service": "Local"},
+						   "h_remote": {"service": "Remote"}},
+		})
+		store.reload()
+		assert store.listing_aliases("swarm", "cluster") == {"service": "<App>"}
+		assert store.listing_aliases("swarm", "other") == {}
+		assert store.listing_aliases("containers", "h_local") == {"service": "Local"}
+		assert store.listing_aliases("containers", "h_remote") == {"service": "Remote"}
+	finally:
+		shutil.rmtree(root, ignore_errors=True)
+
+
+def test_forgetting_a_host_removes_container_aliases_but_keeps_cluster_aliases():
+	root = fresh_root()
+	try:
+		store.set("listing_aliases", {
+			"containers": {"removed": {"web": "frontend"}, "other": {"web": "other frontend"}},
+			"swarm": {"cluster": {"svc": "frontend"}},
+		})
+		assert store.forget_host_containers("removed")
+		store.reload()
+		assert store.listing_aliases("containers", "removed") == {}
+		assert store.listing_aliases("containers", "other") == {"web": "other frontend"}
+		assert store.listing_aliases("swarm", "cluster") == {"svc": "frontend"}
+		assert not store.forget_host_containers("removed")
+	finally:
+		shutil.rmtree(root, ignore_errors=True)

@@ -1118,3 +1118,543 @@ def test_an_ssh_client_still_answers_after_it_was_closed():
 			assert ssh.processes() == 2, ssh.processes()
 		finally:
 			client.close()
+
+
+def swarm_service(service_id="svc", name="stack_web", replicas=1, **fields):
+	return {
+		"ID": service_id,
+		"Spec": {"Name": name, "Mode": {"Replicated": {"Replicas": replicas}},
+				 "Labels": {"com.docker.stack.namespace": "stack"}},
+		**fields,
+	}
+
+
+def swarm_task(task_id, number, state="running", desired="running", slot=1,
+			   created="2026-01-02T00:00:00Z", service_id="svc", node="node"):
+	return {
+		"ID": task_id, "ServiceID": service_id, "Slot": slot, "NodeID": node,
+		"CreatedAt": created, "DesiredState": desired,
+		"Status": {"State": state, "ContainerStatus": {"ContainerID": f"{number:02x}" * 32}},
+	}
+
+
+def swarm_container(number, task_id, state="running", status=None, service_id="svc"):
+	return container_listing.ListedContainer(attrs=container_listing.inspect_like(entry(
+		number, f"task-{task_id}", state, status, labels={
+			"com.docker.swarm.task.id": task_id, "com.docker.swarm.service.id": service_id,
+		})))
+
+
+def swarm_client(active=True, manager=True, cluster="cluster", services=(), tasks=(), node="node"):
+	client = MagicMock()
+	client.info.return_value = {"Swarm": {
+		"LocalNodeState": "active" if active else "inactive", "ControlAvailable": manager,
+		"Cluster": {"ID": cluster} if cluster else {}, "NodeID": node,
+	}}
+	client.api.services.return_value = list(services)
+	client.api.tasks.return_value = list(tasks)
+	return client
+
+
+def test_swarm_list_uses_manager_state_and_keeps_unclassified_tasks_visible():
+	from unittest.mock import patch
+
+	dcb, store, _ = harness.load_bot()
+	old = swarm_task("old", 30, "failed", "shutdown", created="2026-01-01T00:00:00Z")
+	ready = swarm_task("ready", 31)
+	client = swarm_client(services=[swarm_service(), swarm_service("down", "stack_down", 2)],
+						  tasks=[old, ready])
+	containers = [swarm_container(30, "old", "exited"), swarm_container(31, "ready"),
+				  swarm_container(32, "unknown", "exited")]
+	owner = dcb.DockerManager("h_local", client=client)
+	original = store.get("listing_aliases")
+	store.set("listing_aliases", {"swarm": {"cluster": {"svc": "Web <& API>"}}})
+	try:
+		with patch.object(dcb, "manager", return_value=owner), \
+				patch.object(dcb.host_registry, "is_single_host", return_value=True), \
+				patch.object(dcb.host_registry, "local_host_id", return_value="h_local"), \
+				patch.object(owner, "list_containers", return_value=containers):
+			text = dcb.display_all_hosts("/list")
+		assert "Web &lt;&amp; API&gt;" in text and "1/1" in text
+		assert "stack" in text and "down" in text and "0/2" in text
+		assert text.index("down") < text.index("Web &lt;")
+		assert "task-old" not in text and "task-ready" not in text
+		assert "task-unknown" in text
+		assert [c.name for c in containers] == ["task-old", "task-ready", "task-unknown"]
+		client.api.services.assert_called_once_with(status=True)
+		client.api.tasks.assert_called_once_with()
+	finally:
+		store.set("listing_aliases", original)
+
+
+def test_swarm_does_not_hide_failed_predecessor_when_replacement_is_pending_or_unhealthy():
+	import swarm
+
+	old = swarm_task("old", 30, "failed", "shutdown", created="2026-01-01T00:00:00Z")
+	failed = swarm_container(30, "old", "exited")
+	replacement = swarm_container(31, "new", status="Up 4 minutes (unhealthy)")
+	for state, containers in (("pending", [failed]), ("running", [failed, replacement])):
+		client = swarm_client(services=[swarm_service()], tasks=[old, swarm_task("new", 31, state)])
+		view = swarm.inventory({"host": (client, containers)})
+		assert "error" == view.clusters["cluster"][0].state
+		assert failed.id not in view.folded.get("host", set())
+
+
+def test_swarm_state_matrix_and_jobs():
+	import swarm
+
+	services = [
+		swarm_service("healthy", replicas=1),
+		swarm_service("degraded", replicas=2),
+		swarm_service("stopped", replicas=0),
+		swarm_service("updating", UpdateStatus={"State": "updating"}),
+		swarm_service("paused", UpdateStatus={"State": "rollback_paused"}),
+		swarm_service("missing", replicas=2),
+		swarm_service("job", ServiceStatus={"DesiredTasks": 1, "CompletedTasks": 1},
+					  JobStatus={"JobIteration": {"Index": 1}}),
+		swarm_service("global", ServiceStatus={"DesiredTasks": 2}),
+	]
+	services[-2]["Spec"]["Mode"] = {"ReplicatedJob": {"MaxConcurrent": 1, "TotalCompletions": 1}}
+	services[-1]["Spec"]["Mode"] = {"Global": {}}
+	tasks = [swarm_task("running-" + service, i, service_id=service)
+			 for i, service in enumerate(("healthy", "degraded", "global"), 40)]
+	job_task = swarm_task("completed-job", 70, "complete", "complete", service_id="job")
+	job_task["JobIteration"] = {"Index": 1}
+	client = swarm_client(services=services, tasks=[*tasks, job_task])
+	view = swarm.inventory({"host": (client, [])})
+	states = {row.service_id: (row.state, row.running, row.desired)
+			  for row in view.clusters["cluster"]}
+	assert states == {
+		"healthy": ("healthy", 1, 1), "degraded": ("degraded", 1, 2),
+		"stopped": ("stopped", 0, 0), "updating": ("updating", 0, 1),
+		"paused": ("error", 0, 1), "missing": ("error", 0, 2),
+		"job": ("completed", 0, 1), "global": ("degraded", 1, 2),
+	}
+
+
+def test_swarm_worker_and_failed_manager_keep_tasks_visible():
+	import swarm
+
+	worker = swarm_client(manager=False, cluster=None)
+	manager = swarm_client(services=[swarm_service()])
+	manager.api.tasks.side_effect = docker.errors.DockerException("private daemon response")
+	container = swarm_container(30, "unknown", "exited")
+	view = swarm.inventory({"worker": (worker, [container]), "manager": (manager, [])})
+	assert view.partial == {"worker", "manager"}
+	assert not view.clusters and not view.folded
+	worker.api.services.assert_not_called()
+	worker.api.tasks.assert_not_called()
+
+
+def test_swarm_uses_one_manager_per_cluster_and_does_not_query_standalone_services():
+	import swarm
+
+	primary = swarm_client(services=[swarm_service()])
+	secondary = swarm_client()
+	standalone = swarm_client(active=False)
+	view = swarm.inventory({"first": (primary, []), "second": (secondary, []),
+							"plain": (standalone, [])})
+	assert list(view.clusters) == ["cluster"] and not view.partial
+	primary.api.services.assert_called_once()
+	secondary.api.services.assert_not_called()
+	standalone.api.services.assert_not_called()
+
+
+def test_list_escapes_container_aliases_and_keeps_real_names_for_disambiguation():
+	dcb, store, _ = harness.load_bot()
+	containers = [container_listing.ListedContainer(attrs=container_listing.inspect_like(entry(
+		i, name, labels={"com.docker.compose.project": "app", "com.docker.compose.service": name})))
+		for i, name in enumerate(("one", "two"), 30)]
+	original = store.get("listing_aliases")
+	store.set("listing_aliases", {"containers": {"h_local": {"one": "<Same>", "two": "<Same>"}}})
+	try:
+		text = dcb.display_containers(containers, "h_local")
+		assert "&lt;Same&gt; (one)" in text and "&lt;Same&gt; (two)" in text
+		assert [c.name for c in containers] == ["one", "two"]
+	finally:
+		store.set("listing_aliases", original)
+
+
+def test_swarm_matches_worker_tasks_and_preserves_a_local_state_conflict():
+	import swarm
+
+	old = swarm_task("old", 30, "failed", "shutdown", created="2026-01-01T00:00:00Z", node="worker")
+	new = swarm_task("new", 31, node="manager")
+	worker = swarm_client(manager=False, cluster=None, node="worker")
+	manager = swarm_client(node="manager", services=[swarm_service()], tasks=[old, new])
+	container = swarm_container(30, "old", "exited")
+	conflicting = swarm_container(30, "old")
+	view = swarm.inventory({"manager": (manager, []), "worker": (worker, [container])})
+	assert view.folded["worker"] == {container.id}
+	assert view.clusters["cluster"][0].running == 1
+	assert not view.partial
+	view = swarm.inventory({"manager": (manager, []), "worker": (worker, [conflicting])})
+	assert conflicting.id not in view.folded.get("worker", set())
+	assert not view.partial
+
+
+def test_swarm_first_manager_failure_falls_back_to_another_manager():
+	import swarm
+
+	first = swarm_client()
+	first.api.services.side_effect = docker.errors.APIError("not a manager anymore")
+	second = swarm_client(services=[swarm_service()])
+	view = swarm.inventory({"first": (first, []), "second": (second, [])})
+	assert not view.partial and view.clusters["cluster"][0].name == "stack_web"
+	first.api.tasks.assert_not_called()
+	second.api.tasks.assert_called_once_with()
+
+
+def test_swarm_older_api_leaves_global_desired_count_unknown():
+	import swarm
+
+	service = swarm_service()
+	service["Spec"]["Mode"] = {"Global": {}}
+	client = swarm_client(services=[service], tasks=[swarm_task("current", 31)])
+	client.api.services.side_effect = [docker.errors.InvalidVersion("1.41"), [service]]
+	row = swarm.inventory({"host": (client, [])}).clusters["cluster"][0]
+	assert (row.running, row.desired, row.state) == (1, None, "unknown")
+
+
+def test_swarm_does_not_hide_without_verified_generation_slot_and_identity():
+	import swarm
+
+	base_old = swarm_task("old", 30, "failed", "shutdown", created="2026-01-01T00:00:00Z")
+	old = swarm_container(30, "old", "exited")
+	for previous, new in (
+		({**base_old, "CreatedAt": None}, swarm_task("new", 31)),
+		(base_old, swarm_task("new", 31, slot=2)),
+		({**base_old, "Status": {**base_old["Status"], "State": "remove"}}, swarm_task("new", 31)),
+		(base_old, swarm_task("new", 31, created="2025-01-01T00:00:00Z")),
+		({**base_old, "NodeID": "different"}, swarm_task("new", 31)),
+		({**base_old, "Status": {"State": "failed", "ContainerStatus": {"ContainerID": "different"}}},
+		 swarm_task("new", 31)),
+	):
+		client = swarm_client(services=[swarm_service()], tasks=[previous, new])
+		view = swarm.inventory({"host": (client, [old])})
+		assert old.id not in view.folded.get("host", set())
+
+
+def test_swarm_shows_pending_replica_as_degraded_without_exposing_daemon_error():
+	import swarm
+	from formatting import render_swarm_services
+
+	waiting = swarm_task("new", 31, "pending")
+	rejected = swarm_task("rejected", 32, "rejected", service_id="failing")
+	rejected["Status"]["Err"] = "private authentication material"
+	client = swarm_client(services=[swarm_service(), swarm_service("failing")], tasks=[waiting, rejected])
+	rows = swarm.inventory({"host": (client, [])}).clusters["cluster"]
+	assert [row.state for row in rows] == ["degraded", "error"]
+	text = render_swarm_services("cluster", rows, {})
+	assert "private authentication material" not in text
+
+
+def test_swarm_global_replacements_must_be_on_the_same_node():
+	import swarm
+
+	service = swarm_service(ServiceStatus={"DesiredTasks": 1})
+	service["Spec"]["Mode"] = {"Global": {}}
+	old = swarm_task("old", 30, "failed", "shutdown", created="2026-01-01T00:00:00Z")
+	container = swarm_container(30, "old", "exited")
+	for node in ("node", "other"):
+		client = swarm_client(services=[service], tasks=[old, swarm_task("new", 31, node=node)])
+		view = swarm.inventory({"host": (client, [container])})
+		assert (container.id in view.folded.get("host", set())) == (node == "node")
+
+
+def test_swarm_groups_by_application_and_escapes_ambiguous_names_and_headings():
+	import swarm
+	from formatting import render_swarm_services
+
+	first = swarm_service("first", "canonical-one")
+	second = swarm_service("second", "canonical-two")
+	for service in (first, second):
+		service["Spec"]["Labels"] = {"com.docker.compose.project": "<App>"}
+	client = swarm_client(services=[first, second])
+	rows = swarm.inventory({"host": (client, [])}).clusters["cluster"]
+	text = render_swarm_services("cluster<&>", rows, {"first": "<alias>", "second": "<alias>"})
+	assert text.count("&lt;App&gt;") == 1
+	assert "cluster&lt;&amp;&gt;" in text
+	assert "&lt;alias&gt; (canonical-one)" in text and "&lt;alias&gt; (canonical-two)" in text
+
+
+def test_swarm_keeps_manager_only_failures_visible_when_another_slot_is_running():
+	import swarm
+
+	current = swarm_task("current", 31, slot=1)
+	rejected = swarm_task("rejected", 32, "rejected", "shutdown", slot=2)
+	client = swarm_client(services=[swarm_service()], tasks=[current, rejected])
+	row = swarm.inventory({"host": (client, [])}).clusters["cluster"][0]
+	assert (row.state, row.running, row.desired) == ("error", 1, 1)
+
+
+def test_swarm_does_not_certify_an_incomplete_running_task():
+	import swarm
+
+	container = swarm_container(31, "current")
+	for task in (swarm_task("current", 31, slot=None), swarm_task("current", 31, node=""),
+				 swarm_task("current", 31, created=None)):
+		client = swarm_client(services=[swarm_service()], tasks=[task])
+		view = swarm.inventory({"host": (client, [container])})
+		assert view.clusters["cluster"][0].state == "unknown"
+		assert container.id not in view.folded.get("host", set())
+
+
+def test_swarm_ignores_malformed_snapshots_and_preserves_local_inventory():
+	import swarm
+
+	client = swarm_client(services=[swarm_service()], tasks=[{"partial": "task"}])
+	container = swarm_container(30, "unknown", "exited")
+	view = swarm.inventory({"host": (client, [container])})
+	assert not view.clusters and not view.folded and view.partial == {"host"}
+
+
+def test_swarm_keeps_untrusted_group_labels_within_telegram_line_limit():
+	from formatting import render_swarm_services
+	from swarm import Service
+
+	service = Service("svc", "service", "service", "<" * 8000, 1, 1, "healthy")
+	lines = render_swarm_services("cluster", [service], {}).splitlines()
+	assert all(len(line) < 1000 for line in lines)
+	assert "&lt;" in lines[1] and "<" not in lines[1][:-4].removeprefix("📦 <b>")
+
+
+def test_swarm_slow_host_discovery_does_not_hide_a_healthy_clusters_services():
+	import threading
+	import swarm
+
+	slow = swarm_client()
+	release = threading.Event()
+	slow.info.side_effect = lambda: release.wait(5)
+	manager = swarm_client(services=[swarm_service()])
+	try:
+		view = swarm.inventory({"slow": (slow, []), "healthy": (manager, [])}, timeout=0.3)
+		assert "cluster" in view.clusters
+	finally:
+		release.set()
+
+
+def test_swarm_running_job_uses_current_iteration_and_active_job_target():
+	import swarm
+
+	service = swarm_service(ServiceStatus={"DesiredTasks": 1, "CompletedTasks": 0},
+							JobStatus={"JobIteration": {"Index": 2}})
+	service["Spec"]["Mode"] = {"ReplicatedJob": {"MaxConcurrent": 1, "TotalCompletions": 2}}
+	failed = swarm_task("old-job", 30, "failed", "shutdown")
+	failed["JobIteration"] = {"Index": 1}
+	active = swarm_task("active-job", 31, "running", "complete")
+	active["JobIteration"] = {"Index": 2}
+	client = swarm_client(services=[service], tasks=[failed, active])
+	row = swarm.inventory({"host": (client, [])}).clusters["cluster"][0]
+	assert (row.state, row.running, row.desired) == ("healthy", 1, 1)
+
+
+def test_swarm_start_first_reports_both_actually_running_tasks():
+	import swarm
+
+	old = swarm_task("old", 30, "running", "shutdown", created="2026-01-01T00:00:00Z")
+	new = swarm_task("new", 31)
+	client = swarm_client(services=[swarm_service(UpdateStatus={"State": "updating"})], tasks=[old, new])
+	container = swarm_container(30, "old")
+	view = swarm.inventory({"host": (client, [container])})
+	row = view.clusters["cluster"][0]
+	assert (row.state, row.running, row.desired) == ("updating", 2, 1)
+	assert container.id not in view.folded.get("host", set())
+
+
+def test_swarm_slow_primary_manager_does_not_prevent_backup_manager_from_answering():
+	import threading
+	import swarm
+
+	release = threading.Event()
+	primary = swarm_client()
+	primary.api.services.side_effect = lambda **kwargs: release.wait(5)
+	backup = swarm_client(services=[swarm_service()])
+	try:
+		view = swarm.inventory({"primary": (primary, []), "backup": (backup, [])}, timeout=0.3)
+		assert view.clusters["cluster"][0].name == "stack_web"
+	finally:
+		release.set()
+
+
+def test_swarm_unsupported_task_state_is_visible_without_treating_it_as_healthy():
+	import swarm
+
+	previous = swarm_task("old", 30, "failed", "shutdown", created="2026-01-01T00:00:00Z")
+	current = swarm_task("current", 31, desired={"unexpected": "value"})
+	client = swarm_client(services=[swarm_service()], tasks=[previous, current])
+	containers = [swarm_container(30, "old", "exited"), swarm_container(31, "current")]
+	view = swarm.inventory({"host": (client, containers)})
+	assert view.clusters["cluster"][0].state == "error"
+	assert not view.folded
+
+
+def test_swarm_retains_failed_predecessor_when_successor_evidence_is_incomplete_or_conflicting():
+	import swarm
+
+	old = swarm_task("old", 30, "failed", "shutdown", created="2026-01-01T00:00:00Z")
+	failed = swarm_container(30, "old", "exited")
+	wrong_node = swarm_container(31, "new")
+	wrong_node.attrs["Config"]["Labels"]["com.docker.swarm.node.id"] = "different-node"
+	for changes, status_changes, local_candidate in (
+		({"NodeID": ""}, {}, None),
+		({"NodeID": "different-node"}, {}, swarm_container(31, "new")),
+		({"CreatedAt": None}, {}, None),
+		({}, {"ContainerStatus": {}}, None),
+		({}, {"ContainerStatus": {"ContainerID": "1f" * 6}}, None),
+		({}, {"Err": "private task error"}, None),
+		({}, {}, swarm_container(32, "new")),
+		({}, {}, swarm_container(31, "different-task")),
+		({}, {}, swarm_container(31, "new", service_id="different-service")),
+		({}, {}, wrong_node),
+		({}, {}, swarm_container(31, "new", "exited")),
+		({}, {}, swarm_container(31, "new", status="Up (unhealthy)")),
+	):
+		new = {**swarm_task("new", 31), **changes}
+		new["Status"].update(status_changes)
+		client = swarm_client(services=[swarm_service()], tasks=[old, new])
+		containers = [failed] + ([local_candidate] if local_candidate else [])
+		view = swarm.inventory({"host": (client, containers)})
+		assert view.clusters["cluster"][0].state == "error", (changes, status_changes, local_candidate)
+		assert not view.folded, (changes, status_changes, local_candidate)
+
+
+def test_swarm_keeps_successor_evidence_scoped_to_its_cluster_and_node():
+	import swarm
+
+	old = swarm_task("old", 30, "failed", "shutdown", created="2026-01-01T00:00:00Z")
+	new = swarm_task("new", 31)
+	alpha = swarm_client(cluster="alpha", services=[swarm_service()], tasks=[old, new])
+	beta = swarm_client(cluster="beta", services=[swarm_service()], tasks=[old, new])
+	alpha_old = swarm_container(30, "old", "exited")
+	alpha_new = swarm_container(31, "new")
+	beta_old = swarm_container(30, "old", "exited")
+	beta_conflict = swarm_container(32, "new")
+	view = swarm.inventory({"alpha": (alpha, [alpha_old, alpha_new]),
+						"beta": (beta, [beta_old, beta_conflict])})
+	assert view.clusters["alpha"][0].state == "healthy"
+	assert view.clusters["beta"][0].state == "error"
+	assert view.folded == {"alpha": {alpha_old.id, alpha_new.id}}
+
+
+def test_swarm_does_not_fold_a_worker_with_ambiguous_cluster_membership():
+	import swarm
+
+	task = swarm_task("current", 31, node="worker-node")
+	alpha = swarm_client(cluster="alpha", services=[swarm_service()], tasks=[task])
+	beta = swarm_client(cluster="beta", services=[swarm_service()], tasks=[task])
+	worker = swarm_client(manager=False, cluster=None, node="worker-node")
+	view = swarm.inventory({"alpha": (alpha, []), "beta": (beta, []),
+						"worker": (worker, [swarm_container(31, "current")])})
+	assert not view.folded and view.partial == {"worker"}
+	assert {rows[0].state for rows in view.clusters.values()} == {"unknown"}
+
+
+def test_swarm_reads_inventory_through_the_supplied_read_client():
+	import swarm
+
+	working = swarm_client()
+	reader = swarm_client(services=[swarm_service()])
+	select = MagicMock(return_value=reader)
+	view = swarm.inventory({"host": (working, [])}, client_for_host=select)
+	assert view.clusters["cluster"][0].name == "stack_web"
+	select.assert_called_once_with("host", working)
+	working.info.assert_not_called()
+	working.api.services.assert_not_called()
+	reader.info.assert_called_once_with()
+	reader.api.tasks.assert_called_once_with()
+
+
+def test_swarm_reuses_a_stalled_host_request_across_concurrent_refreshes():
+	import threading
+	from concurrent.futures import ThreadPoolExecutor
+
+	import swarm
+
+	for stage in ("discovery", "snapshot"):
+		release = threading.Event()
+		entered = threading.Event()
+		slow = swarm_client()
+
+		def blocked(**kwargs):
+			entered.set()
+			release.wait(5)
+
+		request = slow.info if stage == "discovery" else slow.api.services
+		request.side_effect = blocked
+		hosts = {stage: (slow, [])}
+		with ThreadPoolExecutor(max_workers=5) as calls:
+			try:
+				refreshes = [calls.submit(swarm.inventory, hosts, 0.3)]
+				assert entered.wait(1)
+				refreshes.extend(calls.submit(swarm.inventory, hosts, 0.3) for _ in range(4))
+				for refresh in refreshes:
+					assert not refresh.result(timeout=1).clusters
+				assert not swarm.inventory(hosts, timeout=0.3).clusters
+				assert slow.info.call_count == request.call_count == 1
+			finally:
+				release.set()
+
+
+
+def test_swarm_stalled_hosts_cannot_starve_other_clusters():
+	import threading
+
+	import swarm
+
+	release = threading.Event()
+	slow_hosts = {}
+	for number in range(9):
+		discovery = swarm_client()
+		discovery.info.side_effect = lambda: release.wait(5)
+		snapshot = swarm_client(cluster=f"stalled-{number}")
+		snapshot.api.services.side_effect = lambda **kwargs: release.wait(5)
+		slow_hosts[f"discovery-{number}"] = (discovery, [])
+		slow_hosts[f"snapshot-{number}"] = (snapshot, [])
+	first = swarm_client(cluster="one", services=[swarm_service()])
+	second = swarm_client(cluster="two", services=[swarm_service()])
+	try:
+		started = time.monotonic()
+		view = swarm.inventory({**slow_hosts, "one": (first, []), "two": (second, [])}, timeout=0.3)
+		assert set(view.clusters) == {"one", "two"}
+		assert time.monotonic() - started < 0.8
+	finally:
+		release.set()
+
+
+def test_swarm_complete_node_inventory_rejects_an_absent_successor_and_recovers():
+	import swarm
+
+	old = swarm_task("old", 30, "failed", "shutdown", created="2026-01-01T00:00:00Z")
+	new = swarm_task("new", 31)
+	client = swarm_client(services=[swarm_service()], tasks=[old, new])
+	failed = swarm_container(30, "old", "exited")
+	current = swarm_container(31, "new")
+	hosts = {"host": (client, [failed])}
+	for complete in ((), ("host",)):
+		view = swarm.inventory(hosts, complete_hosts=complete)
+		row = view.clusters["cluster"][0]
+		assert (failed.id in view.folded.get("host", set())) == (not complete)
+		assert row.state == ("error" if complete else "healthy")
+	# The next refresh sees the replacement created after the previous list.
+	hosts["host"] = (client, [failed, current])
+	view = swarm.inventory(hosts, complete_hosts=("host",))
+	assert view.clusters["cluster"][0].state == "healthy"
+	assert view.folded["host"] == {failed.id, current.id}
+
+
+def test_swarm_unqueried_successor_node_is_distinct_from_a_complete_empty_node():
+	import swarm
+
+	old = swarm_task("old", 30, "failed", "shutdown", created="2026-01-01T00:00:00Z")
+	new = swarm_task("new", 31, node="worker")
+	manager = swarm_client(services=[swarm_service()], tasks=[old, new])
+	failed = swarm_container(30, "old", "exited")
+	view = swarm.inventory({"manager": (manager, [failed])}, complete_hosts=("manager",))
+	assert view.clusters["cluster"][0].state == "healthy"
+	assert failed.id in view.folded["manager"]
+	worker = swarm_client(manager=False, node="worker")
+	view = swarm.inventory({"manager": (manager, [failed]), "worker": (worker, [])},
+						   complete_hosts=("manager", "worker"))
+	assert view.clusters["cluster"][0].state == "error"
+	assert failed.id not in view.folded.get("manager", set())

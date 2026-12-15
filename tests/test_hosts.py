@@ -875,3 +875,32 @@ def test_changing_the_url_keeps_the_id_and_what_hangs_from_it():
 	finally:
 		host_registry.reset()
 		shutil.rmtree(root, ignore_errors=True)
+
+
+def test_swarm_inventory_client_has_independent_timeout_and_connection_lifecycle():
+	from unittest.mock import patch
+
+	store, _ = harness.temp_storage()
+	original = store.get("hosts")
+	host_registry.reset()
+	store.set("hosts", [{"id": "h_swarm", "alias": "swarm", "url": "tcp://swarm:2375"}])
+	working, inventory = MagicMock(), MagicMock()
+	try:
+		with patch.object(host_registry, "_build_client", side_effect=[working, inventory]) as build:
+			assert host_registry.client("h_swarm") is working
+			assert host_registry.swarm_client("h_swarm", working) is inventory
+			assert host_registry.swarm_client("h_swarm", working) is inventory
+			assert [call.kwargs["timeout"] for call in build.call_args_list] == [None, 2]
+			host_registry.drop("h_swarm")
+			working.close.assert_called_once_with()
+			inventory.close.assert_called_once_with()
+			try:
+				host_registry.swarm_client("h_swarm", working)
+			except host_registry.HostUnavailable:
+				pass
+			else:
+				raise AssertionError("an invalidated working connection qualified for an inventory")
+			assert build.call_count == 2
+	finally:
+		host_registry.reset()
+		store.set("hosts", original)
