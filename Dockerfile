@@ -4,7 +4,7 @@ FROM ${BASE_IMAGE}
 ARG BASE_IMAGE
 
 # Local beta built from the working tree, including uncommitted changes.
-ARG VERSION=5.7.1-swarm-beta1
+ARG VERSION=5.7.1-swarm-beta2
 LABEL org.opencontainers.image.title="docker-controller-bot" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.source="https://github.com/carlosrabadan059-cpu/docker-controller-bot" \
