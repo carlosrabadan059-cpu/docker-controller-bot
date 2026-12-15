@@ -522,6 +522,29 @@ Lo que pidas tú desde el bot (arrancar, parar, reiniciar) te lo confirma igualm
 
 </details>
 
+### Docker Swarm en `/list`
+
+Si hay un manager registrado entre los hosts de Docker, `/list` muestra cada clúster una vez, con los servicios agrupados por stack o aplicación. Cada fila incluye las réplicas activas y deseadas y el estado del servicio. El bot comprueba el healthcheck cuando también puede observar el contenedor. Si faltan datos o el manager discrepa del inventario local, se conservan las tareas afectadas y su diagnóstico. Las tareas históricas se omiten cuando se confirma la identidad y el estado del reemplazo.
+
+El bot bloquea el arranque, parada, reinicio, eliminación, ejecución de comandos y recreación de contenedores gestionados por Swarm. La protección se aplica a los menús, las acciones masivas, las tareas programadas y las actualizaciones automáticas. Los logs y la información siguen disponibles. La limpieza de contenedores conserva las tareas Swarm y elimina individualmente los contenedores convencionales elegibles sin forzar su eliminación.
+
+Para personalizar los nombres, añade la propiedad `listing_aliases` al `settings.json` del volumen de configuración y reinicia el bot para que vuelva a leer el archivo. Usa el ID de clúster que aparece en `/list`, el ID completo del servicio y, para Docker convencional, el ID de host y el nombre real de contenedor.
+
+El listado muestra el nombre real de Docker junto al alias. Si una orden escrita coincide con un alias de visualización, usa el selector del bot o el nombre real precedido de su host. El alias de un contenedor convencional se conserva al recrearlo con el mismo nombre en el mismo host y se elimina al quitar ese host del bot. Un alias Swarm pertenece al ID de clúster y al ID de servicio: sobrevive a los reemplazos de tareas y a quitar un manager de la configuración. Si eliminas y recreas el servicio, debes asignar el alias al nuevo ID.
+
+```json
+{
+  "listing_aliases": {
+    "swarm": {
+      "<cluster-id>": {"<service-id>": "Web"}
+    },
+    "containers": {
+      "<host-id>": {"jellyfin": "Media"}
+    }
+  }
+}
+```
+
 ## 📊 Estadísticas anónimas
 
 Desde la 5.0.0 el bot envía una vez al día unas cifras anónimas para saber cuánta gente lo usa, en cuántos hosts y qué funciones se usan más. Así sé dónde poner el esfuerzo. Las estadísticas son públicas: [stats.dgongut.com/docker-controller-bot](https://stats.dgongut.com/docker-controller-bot).

@@ -512,6 +512,29 @@ What you ask for from the bot (start, stop, restart) is still confirmed. And it 
 
 </details>
 
+### Docker Swarm in `/list`
+
+When a manager is registered as a Docker host, `/list` shows each cluster once, with services grouped by stack or application. Each row shows active and desired replicas and the service state. The bot uses healthcheck results when it can observe the container. If manager data is missing or disagrees with the local inventory, the affected tasks remain visible for diagnosis. Historical tasks are omitted when the replacement's identity and state are confirmed.
+
+The bot blocks starting, stopping, restarting, deleting, executing commands in, and recreating containers managed by Swarm. This applies to menus, bulk actions, schedules and automatic updates. Logs and information remain available. Container cleanup preserves Swarm tasks and removes eligible standalone containers individually without forcing removal.
+
+To customize display names, add the `listing_aliases` property to `settings.json` in the configuration volume and restart the bot to reload the file. Use the cluster ID shown in `/list`, the full service ID, and, for standalone Docker, the host ID and actual container name.
+
+The listing shows the actual Docker name alongside the alias. If a typed action matches a display alias, use the bot's picker or supply the real name with its host. A standalone container keeps its alias when recreated under the same name on the same host. Removing the host from the bot removes its container aliases. A Swarm alias belongs to a cluster ID and service ID, so it survives task replacement and removal of a manager from the bot. If you delete and recreate the service, assign the alias to the new ID.
+
+```json
+{
+  "listing_aliases": {
+    "swarm": {
+      "<cluster-id>": {"<service-id>": "Web"}
+    },
+    "containers": {
+      "<host-id>": {"jellyfin": "Media"}
+    }
+  }
+}
+```
+
 ## 📊 Anonymous statistics
 
 Since 5.0.0 the bot sends a few anonymous figures once a day, to know how many people use it, on how many hosts and which features are used most. That way I know where to put the effort. The statistics are public: [stats.dgongut.com/docker-controller-bot](https://stats.dgongut.com/docker-controller-bot).
