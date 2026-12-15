@@ -518,9 +518,13 @@ When a manager is registered as a Docker host, `/list` shows each cluster once, 
 
 The bot blocks starting, stopping, restarting, deleting, executing commands in, and recreating containers managed by Swarm. This applies to menus, bulk actions, schedules and automatic updates. Logs and information remain available. Container cleanup preserves Swarm tasks and removes eligible standalone containers individually without forcing removal.
 
-To customize display names, add the `listing_aliases` property to `settings.json` in the configuration volume and restart the bot to reload the file. Use the cluster ID shown in `/list`, the full service ID, and, for standalone Docker, the host ID and actual container name.
+To customize display names, add the `listing_aliases` property to the `settings.json` in the configuration volume and restart the bot so it reads the file again. Use the full cluster ID (`docker info --format '{{.Swarm.Cluster.ID}}'`, or turn on the diagnostic mode below), the full service ID and, for conventional Docker, the host ID and the real container name.
 
-The listing shows the actual Docker name alongside the alias. If a typed action matches a display alias, use the bot's picker or supply the real name with its host. A standalone container keeps its alias when recreated under the same name on the same host. Removing the host from the bot removes its container aliases. A Swarm alias belongs to a cluster ID and service ID, so it survives task replacement and removal of a manager from the bot. If you delete and recreate the service, assign the alias to the new ID.
+The listing is compact, made for a phone: it shows only the alias (or the service's short name) when it is unambiguous, without the real name in brackets; the cluster ID appears only when there are several clusters, and a healthy service is a green dot with no text. Error, degraded, updating and unknown keep their text. If two rows would read the same, both add their real name to tell them apart. Real names remain in `/info` and in the menus, and `"listing_show_canonical": true` in `settings.json` brings back the real name next to every alias and the full cluster ID, for diagnosis.
+
+To group services by application regardless of their stack, use `listing_groups`, in the same format as Swarm aliases: `{"swarm": {"<cluster-id>": {"<service-id>": "My app"}}}`. Group names that are equal (ignoring case) are merged. Exact schema, types and validation rules in `docs/swarm-beta2/SETTINGS.md` (in Spanish).
+
+If a typed action matches a display alias, use the bot's selector or the real name preceded by its host. A conventional container's alias is kept when it is recreated with the same name on the same host and removed when that host is removed from the bot. A Swarm alias belongs to the cluster ID and service ID: it survives task replacements and removing a manager from the configuration. If you delete and recreate the service, assign the alias to the new ID.
 
 ```json
 {
