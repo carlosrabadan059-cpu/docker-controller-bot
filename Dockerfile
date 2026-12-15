@@ -3,24 +3,15 @@ ARG BASE_IMAGE=alpine:3.25.0
 FROM ${BASE_IMAGE}
 ARG BASE_IMAGE
 
-ARG VERSION=5.7.1
-# The sha256 of the release's source zip, to build only what was released:
-#   --build-arg APP_SHA256=$(curl -fsSL https://github.com/dgongut/docker-controller-bot/archive/refs/tags/v<version>.zip | sha256sum | cut -d' ' -f1)
-# A tag can be moved; with this a moved one fails the build instead of
-# going into the image unnoticed.
-ARG APP_SHA256
-
-# Standard OCI labels. The version comes from the same VERSION that picks the
-# source tag below, so it cannot say one thing and contain another; it is
-# what lets the bot — and Watchtower, Diun, Portainer… — announce an update
-# of this image with numbers instead of dates.
+# Local beta built from the working tree, including uncommitted changes.
+ARG VERSION=5.7.1-swarm-beta1
 LABEL org.opencontainers.image.title="docker-controller-bot" \
       org.opencontainers.image.version="${VERSION}" \
-      org.opencontainers.image.source="https://github.com/dgongut/docker-controller-bot" \
-      org.opencontainers.image.url="https://hub.docker.com/r/dgongut/docker-controller-bot" \
+      org.opencontainers.image.source="https://github.com/carlosrabadan059-cpu/docker-controller-bot" \
+      org.opencontainers.image.url="https://github.com/carlosrabadan059-cpu/docker-controller-bot" \
       org.opencontainers.image.licenses="GPL-3.0" \
       org.opencontainers.image.description="Control all your Docker containers from a single place: your Telegram." \
-      org.opencontainers.image.documentation="https://github.com/dgongut/docker-controller-bot#readme" \
+      org.opencontainers.image.documentation="https://github.com/carlosrabadan059-cpu/docker-controller-bot#readme" \
       org.opencontainers.image.authors="dgongut" \
       org.opencontainers.image.base.name="${BASE_IMAGE}"
 
@@ -29,18 +20,19 @@ ENV TZ=UTC \
 
 WORKDIR /app
 
-# Install dependencies and download source
-RUN apk add --no-cache python3 py3-pip tzdata curl unzip py3-paramiko openssh-client && \
-    curl -fsSL https://github.com/dgongut/docker-controller-bot/archive/refs/tags/v${VERSION}.zip -o /tmp/app.zip && \
-    if [ -n "${APP_SHA256}" ]; then echo "${APP_SHA256}  /tmp/app.zip" | sha256sum -c -; fi && \
-    unzip -q /tmp/app.zip -d /tmp && \
-    mv /tmp/docker-controller-bot-${VERSION}/src/* /app && \
-    mv /tmp/docker-controller-bot-${VERSION}/requirements.txt /app && \
-    chmod +x /app/dcb_mute.py && ln -s /app/dcb_mute.py /usr/local/bin/dcb-mute && \
-    rm -rf /tmp/app.zip /tmp/docker-controller-bot-${VERSION}/ && \
-    apk del --no-cache curl unzip && \
-    export PIP_BREAK_SYSTEM_PACKAGES=1 && \
-    pip3 install --no-cache-dir -Ur /app/requirements.txt
+# Install the same runtime dependencies for the selected target architecture.
+RUN apk add --no-cache python3 py3-pip tzdata py3-paramiko openssh-client
+
+COPY requirements.txt /app/
+RUN PIP_BREAK_SYSTEM_PACKAGES=1 pip3 install --no-cache-dir -r /app/requirements.txt
+
+# The build context supplies the fork, including src/swarm.py.
+COPY src/ /app/
+RUN test -s /app/swarm.py && \
+    python3 -m compileall -q /app && \
+    python3 -c "import swarm, container_listing" && \
+    chmod +x /app/dcb_mute.py && \
+    ln -s /app/dcb_mute.py /usr/local/bin/dcb-mute
 
 # A remote ssh:// host whose link dies has to fail, not hang. The bot puts
 # its own timeout on every read from the ssh pipe; these end the connection

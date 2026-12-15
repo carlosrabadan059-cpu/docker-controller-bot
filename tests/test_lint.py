@@ -21,7 +21,7 @@ import harness
 # Every module of the bot, and what each may legitimately read from elsewhere.
 SOURCES = ("core.py", "commands.py", "callbacks.py", "schedules.py", "schedule_manager.py", "i18n.py",
 			"store.py", "migration.py", "callback_registry.py", "dcb_mute.py",
-			"host_registry.py", "container_listing.py", "formatting.py",
+			"host_registry.py", "container_listing.py", "formatting.py", "swarm.py",
 			"docker-controller-bot.py")
 
 
@@ -747,10 +747,26 @@ def test_the_image_ships_every_module():
 	assert "docker-controller-bot.py" in modules and "core.py" in modules, modules
 	assert not [n for n in os.listdir(harness.REPO) if n.endswith(".py")], "hay código fuera de src/"
 	with open(os.path.join(harness.REPO, "Dockerfile"), encoding="utf-8") as f:
-		assert "/src/* /app" in f.read(), "el Dockerfile no copia src/ entero"
+		assert "COPY src/ /app/" in f.read(), "el Dockerfile no copia src/ entero"
 	for name in DOCKERFILES[1:]:
 		with open(os.path.join(harness.REPO, name), encoding="utf-8") as f:
 			assert "COPY src/ /app/" in f.read(), f"{name} no copia src/ entero"
+
+
+def test_the_image_label_and_the_bot_name_the_same_version():
+	"""
+	The OCI label comes from the Dockerfile's VERSION and the bot announces
+	core.VERSION: a beta whose image said one thing and whose bot said another
+	could not be told apart in /info or in the logs.
+	"""
+	import re
+	with open(os.path.join(harness.REPO, "Dockerfile"), encoding="utf-8") as f:
+		declared = re.search(r"^ARG VERSION=(\S+)$", f.read(), re.M)
+	assert declared, "el Dockerfile no declara ARG VERSION"
+	with open(os.path.join(harness.SRC, "core.py"), encoding="utf-8") as f:
+		in_code = re.search(r'^VERSION = "([^"]+)"$', f.read(), re.M)
+	assert in_code, "core.py no declara VERSION"
+	assert declared.group(1) == in_code.group(1), (declared.group(1), in_code.group(1))
 
 
 def test_no_text_is_handed_more_values_than_it_shows():
