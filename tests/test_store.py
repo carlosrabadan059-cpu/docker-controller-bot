@@ -509,3 +509,37 @@ def test_forgetting_a_host_removes_container_aliases_but_keeps_cluster_aliases()
 		assert not store.forget_host_containers("removed")
 	finally:
 		shutil.rmtree(root, ignore_errors=True)
+
+
+def test_a_beta1_settings_file_still_works_in_beta2_and_is_not_rewritten_without_its_aliases():
+	"""
+	A settings.json written for 5.7.1-swarm-beta1 has listing_aliases and
+	neither listing_groups nor listing_show_canonical: it has to read as before,
+	with the two new keys at their defaults, and changing anything else through
+	the bot must not lose what the user wrote.
+	"""
+	import json
+	root = fresh_root()
+	try:
+		beta1 = {"listing_aliases": {"swarm": {"cluster-id": {"service-id": "Web"}},
+									 "containers": {"h_local": {"jellyfin": "Media"}}}}
+		with open(store.settings_path(), "w", encoding="utf-8") as handle:
+			json.dump(beta1, handle)
+		store.reload()
+		assert store.listing_aliases("swarm", "cluster-id") == {"service-id": "Web"}
+		assert store.listing_aliases("containers", "h_local") == {"jellyfin": "Media"}
+		assert store.listing_groups("swarm", "cluster-id") == {}
+		assert store.listing_show_canonical() is False
+		assert store.listing_alias_conflicts("Media", "h_local", "x") is True, "the collision guard is unchanged"
+		store.set("bot.button_columns", 3)
+		with open(store.settings_path(), encoding="utf-8") as handle:
+			written = json.load(handle)
+		assert written["listing_aliases"] == beta1["listing_aliases"], written
+		# The new keys, as documented, are accepted exactly in this shape.
+		store.set("listing_groups", {"swarm": {"cluster-id": {"service-id": "Mi app"}}})
+		store.set("listing_show_canonical", True)
+		store.reload()
+		assert store.listing_groups("swarm", "cluster-id") == {"service-id": "Mi app"}
+		assert store.listing_show_canonical() is True
+	finally:
+		shutil.rmtree(root, ignore_errors=True)

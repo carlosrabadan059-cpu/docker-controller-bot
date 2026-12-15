@@ -34,7 +34,7 @@ from telebot.types import InlineKeyboardMarkup
 from compose_generator import ComposeGenerator
 from formatting import (
 	EVENT_LOG_LINES, by_host, render_container_info, comparison_body, container_line, day_and_time, describe_exit_code, human_duration, log_excerpt, release_notes_url, telegram_head, telegram_tail, version_lines,
-	list_labels, listing_line, render_swarm_services,
+	cluster_labels, list_labels, listing_line, render_swarm_services,
 )
 from docker_update import container_platform, extract_container_config, image_repository, image_version, perform_update, pull_checked, stop_container, updates_in_progress
 from docker_compose_manager import (
@@ -8597,7 +8597,7 @@ def display_containers(containers, host_id=None):
 		grouped = members is not standalone_containers
 		names = ((c.id, aliases.get(c.name) or (container_info_cache[c.id] if grouped else None)
 				  or c.name, c.name if c.name in aliases else None) for c in members)
-		visible_names.update(list_labels(names))
+		visible_names.update(list_labels(names, store.listing_show_canonical()))
 
 	# Build summary with project count
 	project_count = len(project_containers)
@@ -9368,10 +9368,14 @@ def display_all_hosts(comando=""):
 		for entry in unreachable_hosts(sections):
 			rendered.append(get_text("list_host_unreachable", host_alias(entry["id"]), ""))
 
-	for cluster_id, services in view.clusters.items():
-		if services:
-			rendered.append(render_swarm_services(
-				cluster_id, services, store.listing_aliases("swarm", cluster_id)))
+	canonical = store.listing_show_canonical()
+	clusters = {cluster_id: services for cluster_id, services in view.clusters.items() if services}
+	labels = cluster_labels(clusters)
+	for cluster_id, services in clusters.items():
+		rendered.append(render_swarm_services(
+			cluster_id, services, store.listing_aliases("swarm", cluster_id),
+			groups=store.listing_groups("swarm", cluster_id),
+			cluster_label=labels[cluster_id], canonical_always=canonical))
 
 	return "\n\n".join(rendered) if rendered else get_text("error_no_containers_available")
 

@@ -63,6 +63,13 @@ DEFAULTS = {
 	# {"h_xxxx": {"jellyfin": {"updates": "auto"}}}. See container_update_mode.
 	"containers": {},
 	"listing_aliases": {},
+	# Custom groups for Swarm services in /list, as
+	# {"swarm": {"<cluster id>": {"<service id>": "My app"}}}. Wins over the
+	# stack the service was deployed with.
+	"listing_groups": {},
+	# Show the canonical Docker name next to every alias, and the full cluster
+	# id, as the first beta did: for diagnosis. Compact by default.
+	"listing_show_canonical": False,
 }
 
 STATE_DEFAULTS = {
@@ -473,6 +480,15 @@ def _listing_aliases_for(aliases, kind, scope):
 		return {}
 	return {key: name.strip() for key, name in by_scope.items()
 			if isinstance(name, str) and 0 < len(name.strip()) <= 80 and name.isprintable()}
+
+
+def listing_groups(kind, scope):
+	"""Custom list groups keyed by cluster and service, validated like aliases."""
+	return _listing_aliases_for(get("listing_groups"), kind, scope)
+
+
+def listing_show_canonical():
+	return get("listing_show_canonical") is True
 
 
 def listing_alias_conflicts(argument, host_id, container_name):

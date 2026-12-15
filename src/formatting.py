@@ -464,23 +464,35 @@ def listing_line(value):
 	return " ".join("".join(char if char.isprintable() else " " for char in str(value)).split())
 
 
-def list_labels(entries):
-	"""Render display names alongside their canonical names when supplied."""
+def list_labels(entries, canonical_always=False):
+	"""
+	Display names, one per identity, from (identity, label, canonical) entries.
+
+	A name is shown alone when it is unambiguous: the alias or short name is
+	enough, and the canonical name stays one tap away in /info and in the
+	menus. Only a name another entry also shows is qualified with the
+	canonical one in brackets, and with the identity if even that repeats, so
+	that no two rows read the same. `canonical_always` restores the canonical
+	name next to every alias, for diagnosis.
+	"""
 	labels = {}
 	counts = {}
-	qualified = set()
 	for identity, label, canonical in entries:
 		label = listing_line(label)
-		if canonical:
-			name = listing_line(canonical)
-			label = f"{label} ({name})" if label and label != name else name
-			qualified.add(label.casefold())
-		labels[identity] = label
-		counts[label.casefold()] = counts.get(label.casefold(), 0) + 1
+		name = listing_line(canonical) if canonical else ""
+		labels[identity] = (label or name, name)
+		key = (label or name).casefold()
+		counts[key] = counts.get(key, 0) + 1
+	shown = {}
+	for identity, (label, name) in labels.items():
+		qualify = name and label != name and (canonical_always or counts[label.casefold()] > 1)
+		shown[identity] = f"{label} ({name})" if qualify else (label or name)
+	repeated = {}
+	for text in shown.values():
+		repeated[text.casefold()] = repeated.get(text.casefold(), 0) + 1
 	return {
-		identity: html.escape(f"{label} [{identity}]"
-							  if label.casefold() in qualified and counts[label.casefold()] > 1 else label)
-		for identity, label in labels.items()
+		identity: html.escape(f"{text} [{identity}]" if repeated[text.casefold()] > 1 and labels[identity][1] else text)
+		for identity, text in shown.items()
 	}
 
 
@@ -495,22 +507,51 @@ _SWARM_STATES = {
 }
 
 
-def render_swarm_services(cluster_id, services, aliases):
-	groups = {}
+def cluster_labels(cluster_ids, minimum=8):
+	"""
+	What identifies each cluster in /list: nothing when there is one, the
+	shortest prefix that tells them apart when there are several.
+	"""
+	ids = list(cluster_ids)
+	if len(ids) < 2:
+		return {cluster_id: "" for cluster_id in ids}
+	length = minimum
+	while length < max(len(cluster_id) for cluster_id in ids):
+		if len({cluster_id[:length] for cluster_id in ids}) == len(ids):
+			break
+		length += 1
+	return {cluster_id: cluster_id[:length] for cluster_id in ids}
+
+
+def render_swarm_services(cluster_id, services, aliases, groups=None, cluster_label=None, canonical_always=False):
+	"""
+	One cluster for /list, compact for a phone: the cluster id only when asked
+	for or needed, a name per service, and a state word only for what the
+	emoji does not already say (a healthy service is a green dot).
+	"""
+	groups = groups or {}
+	by_group = {}
 	names = {}
 	for service in services:
-		groups.setdefault(service.group, []).append(service)
+		heading = telegram_head(listing_line(groups.get(service.service_id) or service.group), 120)
+		spellings, members = by_group.setdefault(heading.casefold(), (set(), []))
+		spellings.add(heading)
+		members.append(service)
 		names[service.service_id] = telegram_head(listing_line(aliases.get(service.service_id) or service.short_name), 120)
-	labels = list_labels((row.service_id, names[row.service_id], telegram_head(listing_line(row.name), 120))
-						 for row in services)
-	cluster = html.escape(telegram_head(listing_line(cluster_id), 120))
-	lines = [f"🐝 <b>Docker Swarm</b> <code>{cluster}</code>"]
-	for group, members in sorted(groups.items(), key=lambda item: item[0].casefold()):
-		heading = listing_line(group)
+	labels = list_labels(((row.service_id, names[row.service_id], telegram_head(listing_line(row.name), 120))
+						  for row in services), canonical_always)
+	shown = cluster_id if canonical_always or cluster_label is None else cluster_label
+	title = "🐝 <b>Docker Swarm</b>"
+	if shown:
+		title += f" <code>{html.escape(telegram_head(listing_line(shown), 120))}</code>"
+	lines = [title]
+	for spellings, members in sorted(by_group.values(), key=lambda item: min(item[0]).casefold()):
+		heading = min(spellings)
 		if heading:
-			lines.append(f"📦 <b>{html.escape(telegram_head(heading, 120))}</b>")
+			lines.append(f"📦 <b>{html.escape(heading)}</b>")
 		for service in sorted(members, key=lambda row: (names[row.service_id].casefold(), row.name)):
 			emoji, key = _SWARM_STATES[service.state]
 			desired = "?" if service.desired is None else str(service.desired)
-			lines.append(f"  {emoji} {labels[service.service_id]} · {service.running}/{desired} · {get_text(key)}")
+			state = "" if service.state == "healthy" else f" · {get_text(key)}"
+			lines.append(f" {emoji} {labels[service.service_id]} · {service.running}/{desired}{state}")
 	return "\n".join(lines)

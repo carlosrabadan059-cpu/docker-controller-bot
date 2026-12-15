@@ -9301,14 +9301,18 @@ def test_listing_aliases_disambiguate_second_order_collisions_and_normalize_meta
 		("b", "App", "b"),
 		("c", "App (a)", "c"),
 	])
-	assert len(set(labels.values())) == 3 and "App (a) (c)" == labels["c"]
+	# "App (a)" is also what the first one reads once qualified: the two that
+	# would read the same are told apart by their identity, and nobody is
+	# left with a name another row has.
+	assert len(set(labels.values())) == 3, labels
+	assert labels["a"] == "App (a) [a]" and labels["c"] == "App (a) [c]" and labels["b"] == "App (b)", labels
 
 	row = Service("svc", "stack_web", "web", "Ops<&>\n\x00\u202eBackup", 1, 1, "healthy")
 	lines = render_swarm_services("cluster", [row], {}).splitlines()
 	assert len(lines) == 3
 	assert "Ops&lt;&amp;&gt; Backup" in lines[1]
 	assert all("\x00" not in line and "\u202e" not in line for line in lines)
-	assert "web (stack_web)" in unescape(lines[2])
+	assert unescape(lines[2]).strip() == "🟢 web · 1/1", lines
 
 
 def test_swarm_manual_commands_and_callbacks_reach_the_mutation_guard():

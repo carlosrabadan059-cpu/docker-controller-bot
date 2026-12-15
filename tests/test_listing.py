@@ -1658,3 +1658,137 @@ def test_swarm_unqueried_successor_node_is_distinct_from_a_complete_empty_node()
 						   complete_hosts=("manager", "worker"))
 	assert view.clusters["cluster"][0].state == "error"
 	assert failed.id not in view.folded.get("manager", set())
+
+
+# --- The compact /list (5.7.1-swarm-beta2) -----------------------------------
+
+def _service(service_id, name, short, group="stack", running=1, desired=1, state="healthy"):
+	from swarm import Service
+	return Service(service_id, name, short, group, running, desired, state)
+
+
+def test_compact_names_show_only_an_unambiguous_alias_or_short_name():
+	from formatting import list_labels
+	labels = list_labels([("a", "Frontend", "stack_web"), ("b", "api", "stack_api")])
+	assert labels == {"a": "Frontend", "b": "api"}, labels
+	# The canonical names are still there when asked for, to diagnose.
+	assert list_labels([("a", "Frontend", "stack_web")], canonical_always=True) == {"a": "Frontend (stack_web)"}
+
+
+def test_compact_names_qualify_only_what_would_otherwise_read_the_same():
+	from formatting import list_labels
+	# Two aliases that are equal, and a service whose short name is another's alias.
+	labels = list_labels([("a", "Web", "one_web"), ("b", "Web", "two_web"), ("c", "api", "one_api")])
+	assert labels == {"a": "Web (one_web)", "b": "Web (two_web)", "c": "api"}, labels
+	labels = list_labels([("a", "web", "stack_web"), ("b", "web", "other_web")])
+	assert labels["a"] != labels["b"] and "stack_web" in labels["a"] and "other_web" in labels["b"]
+	# An alias equal to what a plain container is called: the aliased one says what it really is.
+	labels = list_labels([("a", "nginx", "real-name"), ("b", "nginx", None)])
+	assert labels == {"a": "nginx (real-name)", "b": "nginx"}, labels
+	# Even the qualified form can collide: identity breaks the tie, so no two rows read alike.
+	labels = list_labels([("a", "App", "a"), ("b", "App", "b"), ("c", "App (a)", "c")])
+	assert len(set(labels.values())) == 3
+
+
+def test_a_healthy_service_is_a_green_dot_and_the_rest_keep_their_words():
+	import formatting
+	from formatting import render_swarm_services
+	rows = [_service("1", "s_ok", "ok"),
+			_service("2", "s_bad", "bad", running=0, state="error"),
+			_service("3", "s_deg", "deg", running=1, desired=3, state="degraded"),
+			_service("4", "s_upd", "upd", state="updating"),
+			_service("5", "s_unk", "unk", state="unknown")]
+	lines = {line.split()[1]: line for line in render_swarm_services("cluster", rows, {}).splitlines()[2:]}
+	assert lines["ok"].strip() == "🟢 ok · 1/1", lines["ok"]
+	assert formatting.get_text("swarm_healthy") not in lines["ok"]
+	for name, state in (("bad", "swarm_error"), ("deg", "swarm_degraded"),
+						("upd", "swarm_updating"), ("unk", "swarm_unknown")):
+		assert lines[name].rstrip().endswith(formatting.get_text(state)), lines[name]
+
+
+def test_the_cluster_id_is_shown_only_when_it_tells_clusters_apart():
+	from formatting import cluster_labels, render_swarm_services
+	one = "yf7pj3rhij7w90oz4motw73f6"
+	assert cluster_labels([one]) == {one: ""}
+	text = render_swarm_services(one, [_service("1", "s_a", "a")], {}, cluster_label="")
+	assert text.splitlines()[0] == "🐝 <b>Docker Swarm</b>" and one not in text
+	two = "yf7pj3rhzzzzzzzzzzzzzzzzz"
+	labels = cluster_labels([one, two])
+	assert len(set(labels.values())) == 2 and all(one.startswith(l) or two.startswith(l) for l in labels.values())
+	assert labels[one] == one[:9] and labels[two] == two[:9], "the shortest prefix that tells them apart"
+	other = cluster_labels(["abcdefgh1111", "zyxwvuts2222"])
+	assert set(other.values()) == {"abcdefgh", "zyxwvuts"}
+	shown = render_swarm_services(one, [_service("1", "s_a", "a")], {}, cluster_label=labels[one])
+	assert f"<code>{labels[one]}</code>" in shown and one not in shown
+	# For diagnosis, the whole id regardless.
+	assert one in render_swarm_services(one, [_service("1", "s_a", "a")], {}, cluster_label="", canonical_always=True)
+
+
+def test_custom_groups_override_the_stack_and_merge_by_name():
+	from formatting import render_swarm_services
+	rows = [_service("1", "s1_web", "web", group="s1"), _service("2", "s2_db", "db", group="s2"),
+			_service("3", "s3_cache", "cache", group="s3"), _service("4", "loose", "loose", group="")]
+	text = render_swarm_services("c", rows, {}, groups={"1": "Mi app", "2": "mi APP", "3": "<Otra>"})
+	lines = text.splitlines()
+	assert lines.count("📦 <b>Mi app</b>") == 1 and "mi APP" not in text, lines
+	# The spelling does not depend on the order the services arrive in.
+	flipped = render_swarm_services("c", list(reversed(rows)), {}, groups={"1": "Mi app", "2": "mi APP", "3": "<Otra>"})
+	assert flipped.splitlines().count("📦 <b>Mi app</b>") == 1 and "mi APP" not in flipped
+	assert lines.index(" 🟢 db · 1/1") > lines.index("📦 <b>Mi app</b>") and " 🟢 web · 1/1" in lines
+	assert "📦 <b>&lt;Otra&gt;</b>" in lines
+	assert " 🟢 loose · 1/1" in lines and lines.index(" 🟢 loose · 1/1") < lines.index("📦 <b>Mi app</b>"), "ungrouped first"
+	assert "s1" not in text and "s2" not in text, "the stack is replaced, not appended"
+
+
+def test_group_settings_are_validated_like_aliases_and_default_to_compact():
+	dcb, store, _ = harness.load_bot()
+	original = store.get("listing_groups")
+	try:
+		assert store.get("listing_show_canonical") is False and store.listing_show_canonical() is False
+		store.set("listing_groups", {"swarm": {"cluster": {"svc": "  Mi app ", "bad": 3, "line": "a\nb", "long": "x" * 81}}})
+		assert store.listing_groups("swarm", "cluster") == {"svc": "Mi app"}
+		assert store.listing_groups("swarm", "other") == {}
+		store.set("listing_groups", ["not", "a", "mapping"])
+		assert store.listing_groups("swarm", "cluster") == {}
+		store.set("listing_show_canonical", True)
+		assert store.listing_show_canonical() is True
+	finally:
+		store.set("listing_groups", original)
+		store.set("listing_show_canonical", False)
+
+
+def test_compact_list_end_to_end_keeps_canonical_names_for_diagnosis_and_the_guards():
+	from unittest.mock import patch
+
+	dcb, store, _ = harness.load_bot()
+	ready = swarm_task("ready", 31)
+	client = swarm_client(services=[swarm_service("svc", "stack_web"), swarm_service("db", "stack_db")],
+						  tasks=[ready, swarm_task("dbt", 32, service_id="db")])
+	containers = [swarm_container(31, "ready"), swarm_container(32, "dbt", service_id="db")]
+	owner = dcb.DockerManager("h_local", client=client)
+	saved = {k: store.get(k) for k in ("listing_aliases", "listing_groups", "listing_show_canonical")}
+
+	def render():
+		with patch.object(dcb, "manager", return_value=owner), \
+				patch.object(dcb.host_registry, "is_single_host", return_value=True), \
+				patch.object(dcb.host_registry, "local_host_id", return_value="h_local"), \
+				patch.object(owner, "list_containers", return_value=containers):
+			return dcb.display_all_hosts("/list")
+
+	try:
+		store.set("listing_aliases", {"swarm": {"cluster": {"svc": "Frontend"}}})
+		store.set("listing_groups", {"swarm": {"cluster": {"svc": "Mi app", "db": "Mi app"}}})
+		compact = render()
+		swarm_part = compact[compact.index("🐝"):]
+		assert swarm_part.splitlines()[0] == "🐝 <b>Docker Swarm</b>", swarm_part
+		assert "📦 <b>Mi app</b>" in swarm_part and "🟢 Frontend · 1/1" in swarm_part and "🟢 db · 1/1" in swarm_part
+		assert "stack_web" not in swarm_part and "cluster" not in swarm_part and "Saludable" not in swarm_part
+		store.set("listing_show_canonical", True)
+		detailed = render()[render().index("🐝"):]
+		assert "Frontend (stack_web)" in detailed and "<code>cluster</code>" in detailed
+		# The alias is still not a handle for actions: the guard against collisions is untouched.
+		assert store.listing_alias_conflicts("Frontend", "h_local", "x") is True
+		assert store.listing_alias_conflicts("stack_web", "h_local", "x") is False
+	finally:
+		for key, value in saved.items():
+			store.set(key, value)
